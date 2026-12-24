@@ -1,6 +1,7 @@
 # RL method
 
-Owner: Tahsinul Haque Dhrubo. Decisions for the RL half, with the evidence behind them.
+Owner: Tahsinul Haque Dhrubo; Ayesha Siddika from 2026-12-24, when she took over the RL half.
+Decisions for the RL half, with the evidence behind them.
 
 Every claim here either cites a line in an installed dependency or a logged run in `outputs/`.
 Nothing in this file is an estimate presented as a measurement.
@@ -168,10 +169,28 @@ at bf16 beside colocated vLLM does not.
 
 ### Hardware this runs on
 
-RTX 5060 Ti 16 GB (Blackwell, cc 12.0), driver 580.173.02, torch 2.13.0+cu130, vLLM 0.27.0,
-15.3 GB RAM, 245 GB free. `scripts/00_setup_check.py` reads `RESULT: PASS` as of 2026-10-14.
-1.5B with group 8 is the dev path here; 3B at bf16 does not fit alongside vLLM and is a P4
-decision (4-bit NF4 or a rented card).
+**Until October:** Dhrubo's RTX 5060 Ti 16 GB (Blackwell, cc 12.0), driver 580.173.02, torch
+2.13.0+cu130, vLLM 0.27.0, 15.3 GB RAM. `scripts/00_setup_check.py` read `RESULT: PASS` on
+2026-10-14.
+
+**The runs reported:** Ayesha's RTX 3060 12 GB (Ampere, cc 8.6), Pop!_OS, 31 GB RAM, torch
+2.13.0+cu130, vLLM 0.27.0, TRL 1.13.0, Python 3.12. Fitting 1.5B GRPO on 12 GB took four
+changes, none of which changes what is trained:
+
+1. **The weights load in bf16** (#42). TRL loads a model named by path in float32 unless
+   `model_init_kwargs` says otherwise, and `bf16=True` only sets autocast; the frozen base held
+   twice the memory `base.yaml` asks for. This applied on the 16 GB card too.
+2. **vLLM sleeps during the training step, at a 0.55 share** (#42, `configs/gpu_12gb.yaml`).
+   At TRL's default 0.3, vLLM started with 0.11 GiB of KV cache for 8,192 tokens. The cost is
+   consequence 3 above: one weight sync per turn.
+3. **The fused (Liger) loss** (#49): full-vocabulary log-probs for one long completion took
+   2 GB in the backward pass (`failure_cases.md` case 6).
+4. **Python 3.12** for the training environment: vLLM 0.27's flashinfer kernels annotate with
+   `array.array[int]`, which 3.11 rejects when vLLM compiles the model.
+
+Measured: the 5-step 1.5B smoke run passes at a 10.4 GB peak, 27-30 s a step on the fake
+corpus; on the real index, 37-58 s a step. The sweep runs on 1.5B (decision B7): 3B does not
+fit beside colocated vLLM on 12 GB without 4-bit.
 
 
 ---
@@ -276,7 +295,12 @@ signal per step is a hyperparameter to settle before the full 1.5B run (decision
 
 ## 5. Faithfulness in the training reward
 
-Finding B, Ayesha's review of #31. **Open: a decision for both of us, before the sweep.**
+Finding B, Ayesha's review of #31. **Decided 2026-12-24: option 2, in the reward function on the
+CPU** (#45). The measurements below are why: on the 12 GB card training already fills the GPU,
+so the scorer cannot share it, and on the CPU it costs time, not memory. Every real training run
+prints `faithfulness on - <model> on cpu, in the reward`; the smoke run leaves it out and says
+so. First real NLI run, before wiring it in: the checkpoint's label order resolved to
+entailment/neutral/contradiction, and a supported claim was entailed by the right passage.
 
 **What happens today.** `rewards_for_trajectories` scores with no `FaithfulnessScorer`, so
 `w_a * faithfulness` is 0.0 for every rollout and the policy is never rewarded for it. Section
