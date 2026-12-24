@@ -31,7 +31,8 @@ env:
 train:
   group_size: 8
   kl_beta: 0.04
-  learning_rate: 1.0e-6
+  # base.yaml's LoRA rate; 1e-6 left the adapter unmoved (failure_cases.md case 7).
+  learning_rate: 1.0e-5
   max_steps: 1000
 
 eval:

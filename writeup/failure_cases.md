@@ -142,6 +142,61 @@ The cases that count have to come from real training, starting with the first lo
   passages. The rerun passed step 30 at a 10.4 GB peak.
 - **Status:** mitigated.
 
+## 7. The overfit test did not overfit: wrong prompt format, too low a learning rate
+
+- **Seen:** 2026-12-25, the 150-step overfit run on 20 training questions that #49 made fit,
+  `base.yaml` as it stood: raw prompts, learning rate 1e-6. Log:
+  `checkpoints/archive/2026-12-25-raw-prompts/logs/overfit-20-lr1e-6.log`.
+- **Symptom:** nothing moved in 150 steps (7,405 s, 11.3 GB peak).
+  - Mean reward by 15-step window: -0.34, -0.25, -0.23, -0.26, -0.21, -0.24, -0.27, -0.30,
+    -0.27, -0.26.
+  - KL from the reference: 0.0011-0.0012 in every window, the level it reached on step 2.
+  - `completions/clipped_ratio`: 0.70-0.85. Three rollouts in four never answered.
+  - On its own 20 questions the adapter scored F1 0.015, against the base model's 0.022.
+  `dev_1.5b.yaml` says a run that has not overfitted by step 150 means the loop is broken.
+- **Diagnosis:** two causes, found separately.
+  1. **The prompt.** Qwen2.5-Instruct was handed its opening prompt as raw text, without the
+     chat template it was tuned on. On 100 dev questions the base model scored F1 0.010: 73
+     episodes ended in a parse error (the answer as prose with no `<answer>` tag) and it
+     rambled on to the token limit with no end of turn in sight. With 75% of rollouts
+     unanswered, most groups compared failures with failures.
+  2. **The learning rate.** 1e-6 is a full fine-tuning rate. The trainer only updates a LoRA
+     adapter, and LoRA typically needs about ten times that. KL that never leaves its step-2
+     level means the policy did not move, whatever the reward said.
+- **Mitigation:** #58 wraps every prompt in the ChatML turn (`model.prompt_format: chatml`), in
+  training, eval and SFT alike. The base model on the same 100 dev questions then scores F1
+  0.107 [0.069, 0.149], answering 89 of 100. This PR sets the learning rate to 1e-5. The rerun
+  with both (`checkpoints/logs/overfit-20.log`, 6,316 s, 10.4 GB peak):
+
+  | 15-step window | 1-15 | 31-45 | 61-75 | 91-105 | 121-135 | 136-150 |
+  |---|---|---|---|---|---|---|
+  | mean reward | 0.17 | 0.34 | 0.43 | 0.47 | 0.53 | 0.41 |
+  | KL | 0.003 | 0.033 | 0.066 | 0.078 | 0.051 | 0.137 |
+  | `clipped_ratio` | 0.07 | 0.08 | 0.08 | 0.13 | 0.07 | 0.05 |
+
+  On its 20 questions, against the base model with the same prompts:
+
+  | | base | adapter |
+  |---|---|---|
+  | EM | 0.05 | 0.10 |
+  | F1 | 0.108 [0.020, 0.236] | 0.174 [0.054, 0.340] |
+  | answer tokens | 12.9 | 4.8 |
+  | unsupported rate | 0.47 | 0.33 |
+  | searches per question | 1.20 | 1.00 |
+  | retrieved nothing, or hit the turn limit | 15% | 0% |
+
+- **What this does not show:** the two changes went in together. A raw-prompt run at 1e-5 was
+  stopped at step 8 to make room for the chat-format one, so the two causes are not measured
+  apart. And the adapter learned, but it did not memorise: two of twenty exactly right, with
+  confidence intervals that overlap the base model's. It learned what the reward pays for
+  across all questions (short answers, a search and an answer every time, fewer unsupported
+  claims) before the
+  answers to these twenty. The full run, not this one, says whether that becomes held-out F1.
+- **What to watch:** searches per question fell to exactly 1.0. That's the retrieval cost
+  doing its job on questions one search can answer, or the first step toward the watchlist's
+  "never search". The λ sweep separates the two.
+- **Status:** mitigated.
+
 ## Format for each case
 
 ```

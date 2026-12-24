@@ -192,6 +192,26 @@ Measured: the 5-step 1.5B smoke run passes at a 10.4 GB peak, 27-30 s a step on 
 corpus; on the real index, 37-58 s a step. The sweep runs on 1.5B (decision B7): 3B does not
 fit beside colocated vLLM on 12 GB without 4-bit.
 
+### The overfit test, on the real index
+
+P3's first exit criterion: 150 steps on 20 training questions, to show that the loop learns at
+all. The first attempt didn't, and the reasons changed two settings every later run inherits
+(`failure_cases.md` case 7):
+
+- **Prompt format (#58).** Every prompt is one ChatML user turn with Qwen's default system
+  prompt, built by `EpisodeConfig.opening_prompt` for training, eval and SFT alike. The episode
+  (searches, injected `<info>` blocks, the answer) runs inside the single assistant turn that
+  follows, and `<|im_end|>`, the model's EOS, ends it.
+- **Learning rate 1e-5.** The trainer updates a LoRA adapter (r=16), and 1e-6 left KL at its
+  noise floor for all 150 steps.
+
+The rerun with both, 2026-12-25 (`checkpoints/logs/overfit-20.log`): mean reward rose from 0.17
+in the first 15 steps to 0.41-0.53 in the last 45, and KL from 0.003 to 0.05-0.14. A median
+37 s a step, 6,316 s in all, 10.4 GB peak. On its own 20 questions the adapter answered in 4.8 tokens
+where the base model used 12.9, and every episode searched and answered. F1 went from 0.108 to
+0.174, but at n=20 the intervals overlap: the loop learns, and 150 steps were not enough to
+memorise twenty multi-hop answers.
+
 
 ---
 
