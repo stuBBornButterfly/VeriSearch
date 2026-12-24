@@ -30,7 +30,7 @@ import numpy as np
 import pytest
 
 from verisearch.cli import CONTEXT_FILENAME, REPORT_JSON, RESULTS_JSONL, _force_utf8, main
-from verisearch.config import DEFAULT_CONFIG_PATH
+from verisearch.config import DEFAULT_CONFIG_PATH, load_config
 from verisearch.data.datasets import (
     DatasetSpec,
     Distribution,
@@ -60,7 +60,7 @@ from verisearch.serve.server import handle_health
 from verisearch.types import Passage, Termination, Trajectory, Turn, TurnKind
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
 
 SPEC = EmbedderSpec(model_name="cli-test", dim=4, normalize=True)
@@ -1595,3 +1595,159 @@ def test_prepare_data_reports_a_bad_field_map_in_one_line(
 def test_prepare_data_rejects_an_unknown_dataset() -> None:
     with pytest.raises(SystemExit):
         main(["prepare-data", "--datasets", "squad"])
+
+
+# ---------------------------------------------------------------------------
+# eval-run - one system over an eval set
+# ---------------------------------------------------------------------------
+
+
+def eval_run_setup(tmp_path: Path, *, k: int = 3) -> tuple[Path, Path]:
+    """An eval set and the context.json eval-context writes for it."""
+    examples = write_examples(tmp_path / "dev.jsonl")
+    context = tmp_path / CONTEXT_FILENAME
+    argv = ["eval-context", "--index", str(build_real_index(tmp_path / "index"))]
+    argv += ["--examples", str(examples), "--dataset", "hotpotqa", "--split", "dev"]
+    argv += ["--k", str(k), "--out", str(context)]
+    assert main(argv) == 0
+    return examples, context
+
+
+def eval_run_argv(tmp_path: Path, kind: str, *extra: str) -> list[str]:
+    examples, context = eval_run_setup(tmp_path)
+    argv = ["eval-run", "--kind", kind, "--examples", str(examples), "--context", str(context)]
+    return [*argv, "--run-name", kind, "--out-dir", str(tmp_path / "run"), *extra]
+
+
+def write_checkpoint(directory: Path, **env: int) -> Path:
+    """A training output directory, as far as eval reads it: the resolved config."""
+    from verisearch.train.grpo import RESOLVED_CONFIG_FILENAME
+
+    config = load_config()
+    if env:
+        config = config.model_copy(update={"env": config.env.model_copy(update=env)})
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / RESOLVED_CONFIG_FILENAME).write_text(config.model_dump_json(), "utf-8")
+    return directory
+
+
+def test_eval_run_plans_a_baseline_on_the_base_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = main(["--plan", *eval_run_argv(tmp_path, "prompted_iterative")])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "system      prompted_iterative" in out
+    assert f"policy      {load_config().model.policy_repo} at http://127.0.0.1:8001" in out
+    assert "checkpoint" not in out
+    assert "nothing run" in out
+
+
+def test_eval_run_refuses_examples_the_context_does_not_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Section 8: identical eval sets. One question too many is a different set."""
+    argv = eval_run_argv(tmp_path, "vanilla_rag")
+    write_examples(tmp_path / "dev.jsonl", n=4)
+    assert main(["--plan", *argv]) == 2
+    assert "n_examples" in capsys.readouterr().err
+
+
+def test_eval_run_refuses_a_context_built_for_another_k(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    examples, context = eval_run_setup(tmp_path, k=5)
+    argv = ["eval-run", "--kind", "vanilla_rag", "--examples", str(examples)]
+    argv += ["--context", str(context), "--run-name", "r", "--out-dir", str(tmp_path / "run")]
+    assert main(["--plan", *argv]) == 2
+    assert "context was built for k=5" in capsys.readouterr().err
+
+
+def test_eval_run_reads_the_trained_lambda_from_the_checkpoint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Never a flag: the lambda a frontier point is labelled with is the one the
+    run trained with."""
+    checkpoint = write_checkpoint(tmp_path / "lambda-run")
+    argv = eval_run_argv(tmp_path, "trained", "--checkpoint", str(checkpoint), "--model", "a")
+    assert main(["--plan", *argv]) == 0
+    lam = load_config().reward.lambda_retrieval_cost
+    assert f"(trained at lambda={lam:g})" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("kind", "extra", "message"),
+    [
+        ("trained", (), "pass --checkpoint"),
+        ("sft_only", (), "pass --checkpoint"),
+        ("vanilla_rag", ("--checkpoint", "somewhere"), "takes no --checkpoint"),
+        ("trained", ("--checkpoint", "CKPT"), "needs --model"),
+        ("trained", ("--checkpoint", "absent", "--model", "a"), "no resolved config"),
+    ],
+)
+def test_eval_run_refuses_a_checkpoint_that_does_not_fit_the_kind(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    extra: tuple[str, ...],
+    message: str,
+) -> None:
+    checkpoint = str(write_checkpoint(tmp_path / "ckpt"))
+    resolved = tuple(checkpoint if part == "CKPT" else part for part in extra)
+    resolved = tuple(str(tmp_path / part) if part == "absent" else part for part in resolved)
+    assert main(["--plan", *eval_run_argv(tmp_path, kind, *resolved)]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_eval_run_refuses_a_checkpoint_trained_with_another_search_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The budget is the denominator of the cost term the policy trained on."""
+    checkpoint = write_checkpoint(tmp_path / "ckpt", search_budget=2)
+    argv = eval_run_argv(tmp_path, "trained", "--checkpoint", str(checkpoint), "--model", "a")
+    assert main(["--plan", *argv]) == 2
+    assert "trained with search_budget=2" in capsys.readouterr().err
+
+
+def test_eval_run_refuses_an_adapter_for_another_base_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from verisearch.train.grpo import RESOLVED_CONFIG_FILENAME
+
+    config = load_config()
+    other = config.model_copy(
+        update={"model": config.model.model_copy(update={"policy_repo": "x/y"})}
+    )
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / RESOLVED_CONFIG_FILENAME).write_text(other.model_dump_json(), "utf-8")
+    argv = eval_run_argv(tmp_path, "sft_only", "--checkpoint", str(checkpoint), "--model", "a")
+    assert main(["--plan", *argv]) == 2
+    assert "is an adapter for x/y" in capsys.readouterr().err
+
+
+def test_eval_run_hands_the_checked_inputs_to_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without --plan it runs. The live policy, retriever and scorer are replaced;
+    what reaches them is checked."""
+    import verisearch.cli as cli
+
+    seen: list[tuple[str, str, int]] = []
+
+    def fake_execute(
+        args: object,
+        kind: BaselineKind,
+        config: object,
+        context: EvalContext,
+        examples: Sequence[object],
+        episode: object,
+        model: str,
+        trained_lambda: object,
+    ) -> int:
+        seen.append((kind.value, model, len(examples)))
+        return 0
+
+    monkeypatch.setattr(cli, "_execute", fake_execute)
+    assert main(eval_run_argv(tmp_path, "no_retrieval")) == 0
+    assert seen == [("no_retrieval", load_config().model.policy_repo, 3)]
