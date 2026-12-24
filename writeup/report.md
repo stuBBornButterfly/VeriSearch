@@ -110,18 +110,50 @@ Nothing in this section is a result, so it can be filled in now and is.
 | | |
 |---|---|
 | Dev policy | `Qwen2.5-1.5B-Instruct` |
-| Final policy | `Qwen2.5-3B-Instruct` |
-| Algorithm | GRPO, group 8, no value network, KL beta 0.04 |
+| Final policy | `Qwen2.5-1.5B-Instruct`. PROJECT.md planned 3B; 3B in bf16 beside colocated vLLM does not fit 12 GB without 4-bit (`rl_method.md`, "Hardware this runs on") |
+| Prompt | one ChatML user turn, Qwen's default system prompt; the episode runs inside the assistant turn (#58) |
+| Algorithm | GRPO (TRL 1.13 `rollout_func`), group 8, one question per step, 1,000 steps, no value network, KL beta 0.04 |
+| Learning rate | 1e-5 on the adapter (`failure_cases.md` case 7) |
 | Adapter | LoRA r=16 alpha=32 dropout=0.05, attention + MLP |
 | Embedder | `BAAI/bge-small-en-v1.5`, 384 dims |
 | Index | FAISS HNSW |
 | NLI | `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`, entailment threshold 0.5 |
 | Reward | `1.0*correctness + 0.5*faithfulness + 0.2*format - lambda*(searches/4) - penalties` |
 | Search budget | 4 |
-| Training data | HotpotQA (distractor) + 2WikiMultihopQA |
-| In-distribution test | held-out slice |
-| Out-of-distribution test | Musique + Bamboogle, never trained on |
-| Hardware | `{{hardware}}` — see README, and it is not settled yet |
+| Training data | 1,000 HotpotQA (distractor) + 1,000 2WikiMultihopQA training questions, drawn with seed 42 (`train-sample`) |
+| In-distribution test | 2,000 HotpotQA + 2,000 2WikiMultihopQA test questions, a fixed hash-ordered slice of each (`regression-set --n 2000 --split test --seed 42`), 4,000 in all |
+| Out-of-distribution test | all of Musique (2,417) and Bamboogle (125), never trained on, against the same corpus (section 5 on what that costs) |
+| Hardware | NVIDIA GeForce RTX 3060 (12 GB), Pop!_OS, 31 GB RAM; torch 2.13.0+cu130, vLLM 0.27.0, TRL 1.13.0, Python 3.12. Everything in this report, training and eval, ran on this one card |
+
+### Data, and where it departs from PROJECT.md
+
+`python -m verisearch.cli prepare-data` builds every file; `data/processed/manifest.json`
+records what it read and dropped.
+
+- **Splits.** HotpotQA's official test set has no answers, so each dataset's
+  train and validation rows are pooled and split 80/5/15 into train, dev and
+  test by a seeded hash (seed 42). "Test" in this report is that held-out 15%:
+  14,650 HotpotQA and 26,904 2WikiMultihopQA questions, from which the 4,000 above
+  are drawn.
+- **2WikiMultihopQA comes from a Hugging Face mirror**, `framolfese/2WikiMultihopQA`,
+  because the original is distributed as a zip, not on the Hub. Cite both: Ho et
+  al., 2020, *Constructing A Multi-hop QA Dataset for Comprehensive Evaluation of
+  Reasoning Steps*, and the mirror.
+- **Leaked test questions are dropped.** Six test questions had the same
+  normalised text as a training question (`leakage.json`). The test copy was
+  dropped and the training copy kept.
+- **The corpus is not Wikipedia.** It is the union of the context paragraphs
+  the two in-distribution datasets ship with their questions (for HotpotQA, two
+  gold paragraphs and eight distractors each): 914,534 passages after exact
+  duplicates are removed, with 76,975 extra versions of a page title kept. It
+  holds the evidence for every in-distribution question by construction and is
+  about three orders of magnitude smaller than Wikipedia, so every
+  in-distribution retrieval number here is an upper bound on what the same
+  policy would get from the full dump. The distractors were chosen to be
+  plausible and wrong, which is what keeps it a retrieval problem
+  (`verisearch/data/build_corpus.py`).
+- **Retrieved passages are cut at 1,500 characters**, at a word, which affects
+  1.9% of passages (`failure_cases.md` case 6).
 
 ### The eval context
 
@@ -134,11 +166,22 @@ contexts differ in any field.
 
 | Field | Value |
 |---|---|
-| dataset / split | `{{?}}` |
-| n examples | `{{?}}` |
-| examples fingerprint | `{{?}}` |
-| retriever fingerprint | `{{?}}` |
-| k | `{{?}}` |
+| dataset / split | `hotpotqa+2wikimultihopqa` / `test` |
+| n examples | 4,000 |
+| examples fingerprint | `ca866571a22f0587` |
+| retriever fingerprint | `de2d9bdcc12d-e7b67c849d5f578f` |
+| k | 3 |
+
+File: `results/raw/test_in_dist_4000/context.json`. The 4,000 are
+`hotpotqa_test_2000.jsonl` then `2wikimultihopqa_test_2000.jsonl`.
+
+**Why a slice and not the full test files.** The two files hold 41,554
+questions. At the measured ~6 episodes a second, one system takes about two
+hours on them, so eight systems take most of a day of the single GPU. At 2,000 a
+dataset, baseline 3's F1 interval on 2,000 training questions was
+[0.097, 0.117], about +/-0.01. That is half the +/-0.02 that section 10 worries
+about at n=500, and every system is scored on the same questions, so the paired
+deltas in section 1 are tighter still.
 
 The retriever fingerprint is read out of the index's own `meta.json` by
 `verisearch/cli.py eval-context`, and there is no flag to override it. A number
@@ -259,13 +302,33 @@ and nowhere else.
 
 | Field | Value |
 |---|---|
-| dataset / split | `{{?}}` |
-| n examples | `{{?}}` |
-| examples fingerprint | `{{?}}` |
-| retriever fingerprint | `{{?}}` |
+| dataset / split | `musique+bamboogle` / `ood` |
+| n examples | 2,542 |
+| examples fingerprint | `77520655efb27913` |
+| retriever fingerprint | `de2d9bdcc12d-e7b67c849d5f578f` |
 
 The retriever fingerprint should match section 2's. The *corpus* is shared; only
 the questions change.
+
+**Most of the OOD evidence is not in the corpus.** The corpus is the context
+paragraphs HotpotQA and 2WikiMultihopQA ship (914,534 passages, section 2). Musique's own
+paragraphs were not added, so that the retriever and index are the ones the
+policy trained against. The cost is coverage, measured by
+`spikes/measure_ood_coverage.py` (`checkpoints/logs/ood-coverage.log`):
+
+| Musique, 2,417 questions, 6,404 supporting paragraphs | |
+|---|---|
+| supporting paragraphs whose page is in the corpus | 43.8% |
+| supporting paragraphs whose text is in the corpus | 10.9% |
+| questions with every supporting page in the corpus | 17.4% (420) |
+| questions with every supporting paragraph in the corpus | 1.7% (41) |
+
+"Text in the corpus" is strict: a passage under the same title has to contain
+the paragraph's first 120 characters, so a reworded revision of the same page
+counts as missing. Bamboogle ships no evidence, so its coverage is not measured.
+On this corpus the OOD table measures what each system does when the evidence is
+mostly missing: whether it answers anyway, from memory, or says less. Read the
+unsupported-claim rate and `no_retrieval`'s column before F1.
 
 ---
 
