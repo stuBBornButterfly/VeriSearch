@@ -56,6 +56,7 @@ from verisearch.types import (
     Claim,
     Entailment,
     FaithfulnessResult,
+    ParseFailure,
     Passage,
     Termination,
     Trajectory,
@@ -464,25 +465,27 @@ def test_a_correct_answer_from_no_retrieval_is_reported_correct() -> None:
     assert result.failure is FailureReason.CORRECT
 
 
-def test_a_turn_limited_episode_reports_no_answer_not_turn_limit() -> None:
-    """Documenting `classify_failure`'s precedence rather than working around
-    it: NO_ANSWER is checked before TURN_LIMIT, so TURN_LIMIT only ever fires
-    for an episode that *did* answer, was wrong, and hit the limit.
-
-    Worth a look in review of #5 - as written, the turn_limit bucket will be
-    near-empty in every report, and 'ran out of turns without answering' lands
-    under no_answer."""
+@pytest.mark.parametrize(
+    "termination", [Termination.MAX_TURNS, Termination.SEARCH_BUDGET_EXHAUSTED]
+)
+def test_running_out_before_answering_is_the_turn_limit(termination: Termination) -> None:
+    """Decided 2026-12-24 (A11). This test used to document the opposite: the
+    bucket was checked after NO_ANSWER, so it could never fill. Out of searches
+    counts too, because with the configured budget it always comes first."""
     example = make_example("q1")
-    starved = score_example(
-        example, make_trajectory(example, answer=None, termination=Termination.MAX_TURNS)
-    )
-    assert starved.failure is FailureReason.NO_ANSWER
+    result = score_example(example, make_trajectory(example, answer=None, termination=termination))
+    assert result.failure is FailureReason.TURN_LIMIT
+    assert result.termination is termination
 
-    answered_but_wrong = score_example(
-        example,
-        make_trajectory(example, answer="Charles Babbage", termination=Termination.MAX_TURNS),
+
+def test_a_parse_error_without_an_answer_is_no_answer() -> None:
+    """What NO_ANSWER now holds: an episode that stopped for another reason."""
+    example = make_example("q1")
+    failed = make_trajectory(example, answer=None, termination=Termination.MAX_TURNS).model_copy(
+        update={"termination": Termination.PARSE_ERROR, "parse_failure": ParseFailure.UNCLOSED_TAG}
     )
-    assert answered_but_wrong.failure is FailureReason.TURN_LIMIT
+    result = score_example(example, Trajectory.model_validate(failed.model_dump()))
+    assert result.failure is FailureReason.NO_ANSWER
 
 
 # ---------------------------------------------------------------------------
