@@ -462,8 +462,10 @@ def test_serve_retrieval_hands_the_checked_inputs_to_the_server(
         host: str,
         port: int,
         ef_search: int | None,
+        max_chars: int | None,
     ) -> int:
         assert spec == SPEC
+        assert max_chars == load_config().retrieval.max_passage_chars
         seen.append((index_dir, corpus, host, port, ef_search))
         return 0
 

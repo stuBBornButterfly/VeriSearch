@@ -405,6 +405,9 @@ def run_training(  # pragma: no cover - needs the [train] extra and a GPU
             vllm_max_model_length=CONTEXT_TOKENS,
             vllm_gpu_memory_utilization=config.train.vllm_gpu_memory_utilization,
             vllm_enable_sleep_mode=config.train.vllm_sleep_mode,
+            # TRL's own Liger path keeps the env_mask (as tool_mask), the vLLM
+            # importance ratio and the KL term: grpo_trainer.compute_liger_loss.
+            use_liger_kernel=config.train.liger_loss,
             generation_kwargs={
                 "stop": list(config.env.stop_sequences),
                 "include_stop_str_in_output": True,
@@ -614,6 +617,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"dtype        {config.model.dtype}")
     sleep = "on" if config.train.vllm_sleep_mode else "off"
     print(f"vllm memory  {config.train.vllm_gpu_memory_utilization:g} of the GPU, sleep {sleep}")
+    print(f"loss         {'fused (liger)' if config.train.liger_loss else 'standard'}")
     print(f"lambda       {config.reward.lambda_retrieval_cost}")
     print(f"retriever    {type(retriever).__name__}")
     # Finding B, decided 2026-12-24: faithfulness is in the reward. The smoke

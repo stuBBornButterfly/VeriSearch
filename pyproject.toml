@@ -83,6 +83,10 @@ train = [
     # Widen this only in a PR where `tests/test_masking.py` passed against the
     # new version first.
     "trl>=1.13,<1.14",
+    # TRL's fused GRPO loss (`train.liger_loss`): computes the loss in chunks
+    # instead of holding full-vocabulary log-probs for a whole completion,
+    # which a 12 GB card cannot. Same mask, same importance ratio, same KL.
+    "liger-kernel>=0.6",
 ]
 
 [tool.hatch.build.targets.wheel]

@@ -363,13 +363,15 @@ def serve_retrieval(args: argparse.Namespace) -> int:
     ef_search = config.retrieval.ef_search
     built = "" if meta.ef_search is None else f" (index built with {meta.ef_search})"
     print(f"efSearch    {ef_search if ef_search is not None else meta.ef_search}{built}")
+    max_chars = config.retrieval.max_passage_chars
+    print(f"passages    {'whole' if max_chars is None else f'cut at {max_chars} characters'}")
     print(f"serving     http://{host}:{port} (retrieval.service_url)")
 
     if args.plan:
         print("\nplan only, nothing started. Drop --plan to serve.")
         return 0
 
-    return _serve(index_dir, corpus_path, spec, meta, host, port, ef_search)
+    return _serve(index_dir, corpus_path, spec, meta, host, port, ef_search, max_chars)
 
 
 def _host_and_port(url: str) -> tuple[str, int]:
@@ -388,6 +390,7 @@ def _serve(  # pragma: no cover - needs the [retrieval] extra and a built index
     host: str,
     port: int,
     ef_search: int | None,
+    max_chars: int | None,
 ) -> int:
     """Load the index, the documents and the embedder, then block serving.
 
@@ -407,11 +410,15 @@ def _serve(  # pragma: no cover - needs the [retrieval] extra and a built index
             if ef_search is not None:
                 index.set_ef_search(ef_search)
             in_force = index.ef_search
-        retriever = LocalRetriever(index, _load_embedder(spec), load_doc_store(corpus_path))
+        retriever = LocalRetriever(
+            index, _load_embedder(spec), load_doc_store(corpus_path), max_chars=max_chars
+        )
     except _EXPECTED as exc:
         return _fail(str(exc))
     print(f"ready       {retriever.n_docs} documents, efSearch {in_force}", flush=True)
-    app = create_app(retriever, meta, retriever.n_docs, ef_search=in_force)
+    app = create_app(
+        retriever, meta, retriever.n_docs, ef_search=in_force, max_passage_chars=max_chars
+    )
     uvicorn.run(app, host=host, port=port)
     return 0
 
@@ -751,7 +758,12 @@ def _execute(  # pragma: no cover - needs vllm serve, the retrieval service and 
 
     try:
         retriever = HttpRetriever(config.retrieval.service_url)
-        check_serving(retriever.health(), context, ef_search=config.retrieval.ef_search)
+        check_serving(
+            retriever.health(),
+            context,
+            ef_search=config.retrieval.ef_search,
+            max_passage_chars=config.retrieval.max_passage_chars,
+        )
         sampling = Sampling()
         policy = VllmHttpPolicy(args.policy_url, model, sampling=sampling)
         nli = NliSpec(
@@ -768,6 +780,7 @@ def _execute(  # pragma: no cover - needs vllm serve, the retrieval service and 
             sampling=sampling,
             retriever_fingerprint=context.retriever_fingerprint,
             ef_search=config.retrieval.ef_search,
+            max_passage_chars=config.retrieval.max_passage_chars,
             config_fingerprint=config.fingerprint,
             nli_model=nli.model_name,
             workers=args.workers,

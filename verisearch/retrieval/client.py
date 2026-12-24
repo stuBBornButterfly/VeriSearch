@@ -262,8 +262,11 @@ class LocalRetriever:
         docs: DocStore,
         *,
         one_per_page: bool = True,
+        max_chars: int | None = None,
     ) -> None:
         check_compatible(index.meta, embedder.spec)
+        if max_chars is not None and max_chars < 1:
+            raise RetrievalError(f"max_chars must be at least 1, got {max_chars}")
         if len(docs) < index.meta.n_vectors:
             # Fewer documents than vectors guarantees unresolvable hits. Caught
             # at construction because the alternative is finding out partway
@@ -276,6 +279,7 @@ class LocalRetriever:
         self._embedder = embedder
         self._docs = docs
         self._one_per_page = one_per_page
+        self._max_chars = max_chars
 
     @property
     def meta(self) -> IndexMeta:
@@ -344,10 +348,29 @@ class LocalRetriever:
                     f"the document store. The index and the corpus were built from "
                     f"different data - rebuild the index from this corpus."
                 )
-            passages.append(
-                Passage(doc_id=doc.doc_id, title=doc.title, text=doc.text, score=hit.score)
-            )
+            text = doc.text if self._max_chars is None else clip_text(doc.text, self._max_chars)
+            passages.append(Passage(doc_id=doc.doc_id, title=doc.title, text=text, score=hit.score))
         return passages
+
+
+CLIP_MARK = " ..."
+
+
+def clip_text(text: str, max_chars: int) -> str:
+    """At most `max_chars` of `text`, cut at a word, marked as cut.
+
+    Applied where a passage is made, so the policy reads and the faithfulness
+    scorer checks the same words. Passages run to 19,246 characters in the
+    corpus; uncut, a few of them fill a context.
+    """
+    if len(text) <= max_chars:
+        return text
+    room = max(1, max_chars - len(CLIP_MARK))
+    cut = text[:room]
+    space = cut.rfind(" ")
+    if space > room // 2:
+        cut = cut[:space]
+    return cut.rstrip() + CLIP_MARK
 
 
 def _first_per_page(passages: Sequence[Passage], k: int) -> list[Passage]:
