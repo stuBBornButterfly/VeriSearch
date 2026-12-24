@@ -207,8 +207,11 @@ def test_the_dataset_is_baseline_threes_wins_with_the_episode_prompt(tmp_path: P
     assert [e.question_id for e in data] == ["q0", "q2", "q4"]
     assert skipped == 0
     prompt = CharTokenizer().decode([i for i in data[0].input_ids if i != EOS])
-    assert prompt.startswith("Answer the question using evidence you retrieve.")
+    # The prompt the episode loop builds, in base.yaml's chat format.
+    assert prompt.startswith("<|im_start|>system\nYou are Qwen")
+    assert "<|im_start|>user\nAnswer the question using evidence you retrieve." in prompt
     assert "You may search at most 4 times" in prompt
+    assert "<|im_end|>\n<|im_start|>assistant\n" in prompt
 
 
 def test_a_run_with_no_wins_is_refused(tmp_path: Path) -> None:

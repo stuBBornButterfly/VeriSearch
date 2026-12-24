@@ -38,11 +38,12 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from verisearch.config import Config
+from verisearch.config import Config, PromptFormat
 from verisearch.env.parser import Action, parse_turn
 from verisearch.env.protocol import (
     STOP_SEQUENCES,
     check_stop_sequences,
+    format_prompt,
     render_injection,
     render_prompt,
 )
@@ -149,16 +150,39 @@ class EpisodeConfig(BaseModel):
     max_new_tokens: int = Field(ge=1)
     top_k: int = Field(ge=1)
     stop_sequences: tuple[str, ...] = STOP_SEQUENCES
+    prompt_format: PromptFormat = PromptFormat.RAW
+    system_prompt: str | None = None
 
     @classmethod
     def from_config(cls, config: Config) -> EpisodeConfig:
-        """Take every limit from the YAML, including `retrieval.top_k`."""
+        """Take every limit from the YAML, including `retrieval.top_k`, and the
+        prompt format from `model`."""
         return cls(
             search_budget=config.env.search_budget,
             max_turns=config.env.max_turns,
             max_new_tokens=config.env.max_new_tokens,
             top_k=config.retrieval.top_k,
             stop_sequences=config.env.stop_sequences,
+            prompt_format=config.model.prompt_format,
+            system_prompt=config.model.system_prompt,
+        )
+
+    def wrap(self, text: str) -> str:
+        """`text` in this config's prompt format. Every prompt a policy is
+        handed goes through here, the one-turn baselines' included."""
+        return format_prompt(
+            text, prompt_format=self.prompt_format, system_prompt=self.system_prompt
+        )
+
+    def opening_prompt(self, question: str) -> str:
+        """The episode's opening prompt, at this config's budget and `top_k`.
+
+        The one place it is built: the episode loop, GRPO's dataset and prompt
+        index, and SFT all call this, so training, SFT and eval cannot hand the
+        policy different text for the same question.
+        """
+        return self.wrap(
+            render_prompt(question, search_budget=self.search_budget, top_k=self.top_k)
         )
 
 
@@ -227,7 +251,7 @@ def run_token_episode(
 
 
 def _prompt(question: Question, config: EpisodeConfig) -> str:
-    return render_prompt(question.question, search_budget=config.search_budget, top_k=config.top_k)
+    return config.opening_prompt(question.question)
 
 
 class _Context(Protocol):

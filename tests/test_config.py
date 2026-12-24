@@ -734,3 +734,22 @@ def test_passages_are_cut_at_the_configured_length() -> None:
     section = load_config().retrieval.model_dump()
     section.pop("max_passage_chars")
     assert RetrievalConfig(**section).max_passage_chars is None
+
+
+def test_base_yaml_hands_the_policy_its_chat_format() -> None:
+    from verisearch.config import PromptFormat
+
+    model = load_config().model
+    assert model.prompt_format is PromptFormat.CHATML
+    assert model.system_prompt is not None
+
+
+def test_a_system_prompt_without_a_chat_format_is_refused() -> None:
+    with pytest.raises(ValueError, match="system_prompt needs prompt_format: chatml"):
+        ModelConfig(policy="p", policy_repo="r/p", prompt_format="raw", system_prompt="Hi.")
+
+
+def test_a_config_from_before_the_prompt_format_reads_as_raw() -> None:
+    from verisearch.config import PromptFormat
+
+    assert ModelConfig(policy="p", policy_repo="r/p").prompt_format is PromptFormat.RAW

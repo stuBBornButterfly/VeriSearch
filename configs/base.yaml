@@ -10,6 +10,16 @@ model:
   policy_repo: Qwen/Qwen2.5-1.5B-Instruct
   dtype: bfloat16
   load_in_4bit: false
+  # The opening prompt as one ChatML user turn with the assistant's turn opened:
+  # character for character what Qwen2.5-Instruct's chat template builds
+  # (tests/test_token_context_qwen.py). The episode runs inside that assistant
+  # turn and the model ends it with <|im_end|>, its EOS. Until 2026-12-25 the
+  # prompt went in as raw text, which is not the input the Instruct model was
+  # tuned on: on dev100 it closed an answer in <answer> tags 7 times in 100 and
+  # rambled on past its answer instead of ending the turn, and 75% of the
+  # overfit run's rollouts never answered at all.
+  prompt_format: chatml
+  system_prompt: You are Qwen, created by Alibaba Cloud. You are a helpful assistant.
 
 lora:
   r: 16

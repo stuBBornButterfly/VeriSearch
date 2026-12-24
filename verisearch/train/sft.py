@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, Field
 
 from verisearch.config import Config, load_config
-from verisearch.env.protocol import render_prompt
+from verisearch.env.episode import EpisodeConfig
 from verisearch.eval.baselines import EvalError
 from verisearch.eval.execute import TRAJECTORIES_JSONL
 from verisearch.eval.harness import RESULTS_JSONL, read_results
@@ -157,14 +157,11 @@ def build_dataset(
     wins = successful(results, read_trajectories(run_dir / TRAJECTORIES_JSONL))
     if not wins:
         raise SftError(f"{run_dir} has no exactly-right answered trajectories to train on")
+    episode = EpisodeConfig.from_config(config)
     examples: list[SftExample] = []
     skipped = 0
     for trajectory in wins:
-        prompt = render_prompt(
-            trajectory.question,
-            search_budget=config.env.search_budget,
-            top_k=config.retrieval.top_k,
-        )
+        prompt = episode.opening_prompt(trajectory.question)
         example = build_example(
             trajectory, prompt, tokenizer, eos_id=eos_id, max_length=config.sft.max_length
         )
