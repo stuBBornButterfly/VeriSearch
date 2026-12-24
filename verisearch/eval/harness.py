@@ -241,7 +241,16 @@ def score_example(
             hit_turn_limit=trajectory.termination in _RAN_OUT,
             retrieved_count=len(passages),
         ),
-        precision_at_k=precision_at_k(titles, example.supporting_titles) if titles else None,
+        # Undefined, not 0.0, in two cases: nothing was retrieved (baseline 1),
+        # or the dataset never said which paragraphs were gold (Musique as
+        # prepared, Bamboogle). Scored as 0.0, the second put "every retrieved
+        # passage was wrong" in the OOD table for a set with no right answer to
+        # compare against.
+        precision_at_k=(
+            precision_at_k(titles, example.supporting_titles)
+            if titles and example.supporting_titles
+            else None
+        ),
         recall_at_k=(
             recall_at_k(titles, example.supporting_titles) if example.supporting_titles else None
         ),

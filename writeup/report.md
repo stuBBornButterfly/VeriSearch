@@ -283,7 +283,10 @@ Reading notes, written before the numbers so they cannot be chosen to suit them:
   as perfect faithfulness and mean the opposite.
 - **Precision@k is `n/a` for `no_retrieval`** — it retrieved nothing, so the
   metric is undefined, not zero.
-- **Recall@k is `n/a` on Bamboogle**, which ships no supporting titles.
+- **Precision@k and recall@k are `n/a` out of distribution.** Bamboogle ships
+  no supporting titles, and Musique's are not carried into the prepared set
+  (its paragraphs are not in the corpus, section 5), so there is no gold to
+  score retrieval against. Before #63 precision was scored as 0.0 there.
 - **Answer tokens is a hack canary**, not a quality measure. Section 6: copying
   passages verbatim farms the faithfulness reward, and the signal is length
   climbing while F1 stays flat.
