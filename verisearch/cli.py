@@ -322,7 +322,7 @@ def eval_context(args: argparse.Namespace) -> int:
             [example.question_id for example in examples],
             dataset=args.dataset,
             split=args.split,
-            retriever_fingerprint=meta.embedder_fingerprint,
+            retriever_fingerprint=meta.retriever_fingerprint,
             k=args.k,
         )
     except _EXPECTED as exc:
@@ -330,6 +330,7 @@ def eval_context(args: argparse.Namespace) -> int:
 
     print(f"index       {index_dir} ({meta.index_type}, {meta.n_vectors} vectors)")
     print(f"embedder    {meta.embedder_model} fingerprint={meta.embedder_fingerprint}")
+    print(f"corpus      fingerprint={meta.corpus_fingerprint}")
     print(f"eval set    {examples_path} ({context.n_examples} examples)")
     print(f"examples    fingerprint={context.examples_fingerprint}")
     print(f"k           {context.k}")
@@ -498,7 +499,7 @@ def eval_regression(args: argparse.Namespace) -> int:
             [example.question_id for example in examples],
             dataset=args.dataset,
             split=args.split,
-            retriever_fingerprint=meta.embedder_fingerprint,
+            retriever_fingerprint=meta.retriever_fingerprint,
             k=args.k,
         )
         reference = load_run(reference_dir / REPORT_JSON, reference_dir / RESULTS_JSONL)

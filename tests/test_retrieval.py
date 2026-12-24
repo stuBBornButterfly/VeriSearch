@@ -34,6 +34,7 @@ from verisearch.retrieval.index import (
     VectorIndexError,
     _import_faiss,
     check_compatible,
+    fingerprint_corpus,
     load_index,
     load_meta,
     recall_against_oracle,
@@ -221,6 +222,46 @@ def test_an_old_scheme_version_is_refused() -> None:
     meta = _index().meta.model_copy(update={"scheme_version": INDEX_SCHEME_VERSION - 1})
     with pytest.raises(VectorIndexError, match="Rebuild it"):
         check_compatible(meta, _spec())
+
+
+def test_an_index_written_before_the_corpus_fingerprint_is_refused(tmp_path: Path) -> None:
+    """Scheme 1 had no corpus fingerprint. Such an index cannot say which corpus
+    it holds, so it is rebuilt rather than guessed about."""
+    _index().save(tmp_path)
+    meta_path = tmp_path / "meta.json"
+    old = json.loads(meta_path.read_text(encoding="utf-8"))
+    del old["corpus_fingerprint"]
+    old["scheme_version"] = 1
+    meta_path.write_text(json.dumps(old), encoding="utf-8")
+    with pytest.raises(VectorIndexError, match="not a valid index metadata file"):
+        load_meta(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Which corpus
+# ---------------------------------------------------------------------------
+
+
+def test_the_corpus_fingerprint_ignores_the_order_the_corpus_was_written_in() -> None:
+    assert fingerprint_corpus(["a", "b", "c"]) == fingerprint_corpus(["c", "a", "b"])
+
+
+def test_one_changed_document_changes_the_corpus_fingerprint() -> None:
+    assert fingerprint_corpus(["a", "b", "c"]) != fingerprint_corpus(["a", "b", "d"])
+
+
+def test_build_records_the_corpus_and_the_retriever_names_both() -> None:
+    ids = [f"doc{i}" for i in range(4)]
+    meta = BruteForceIndex.build(_vectors(4), ids, _spec()).meta
+    assert meta.corpus_fingerprint == fingerprint_corpus(ids)
+    assert meta.retriever_fingerprint == f"{meta.embedder_fingerprint}-{meta.corpus_fingerprint}"
+
+
+def test_the_same_embedder_over_another_corpus_is_another_retriever() -> None:
+    first = BruteForceIndex.build(_vectors(3), ["a", "b", "c"], _spec()).meta
+    second = BruteForceIndex.build(_vectors(3), ["a", "b", "z"], _spec()).meta
+    assert first.embedder_fingerprint == second.embedder_fingerprint
+    assert first.retriever_fingerprint != second.retriever_fingerprint
 
 
 # ---------------------------------------------------------------------------

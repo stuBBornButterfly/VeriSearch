@@ -21,6 +21,7 @@ Owner: Ayesha.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +40,9 @@ if TYPE_CHECKING:
 
 # Bump when the on-disk layout or the scoring changes. An index written under an
 # older scheme is refused rather than reinterpreted.
-INDEX_SCHEME_VERSION = 1
+#
+# 2: the metadata records which corpus the index was built from.
+INDEX_SCHEME_VERSION = 2
 
 # HNSW graph parameters. M is the node degree; efConstruction and efSearch trade
 # recall against time at build and query respectively.
@@ -83,6 +86,17 @@ class IndexHit(BaseModel):
     row: int = Field(ge=0)
 
 
+def fingerprint_corpus(doc_ids: Sequence[str]) -> str:
+    """Which corpus an index was built from: a short hash of its doc ids.
+
+    A doc id is already a hash of its page's title and text (`data/build_corpus.py`),
+    so the sorted ids identify the corpus's content without reading it again,
+    and the order the corpus happened to be written in cannot change the result.
+    """
+    joined = "\n".join(sorted(doc_ids))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+
+
 class IndexMeta(BaseModel):
     """What an index needs to know about itself to be used safely."""
 
@@ -92,6 +106,7 @@ class IndexMeta(BaseModel):
     index_type: str
     embedder_fingerprint: str
     embedder_model: str
+    corpus_fingerprint: str = Field(min_length=1)
     dim: int = Field(ge=1)
     normalize: bool
     n_vectors: int = Field(ge=1)
@@ -100,6 +115,16 @@ class IndexMeta(BaseModel):
     ef_construction: int | None = None
     ef_search: int | None = None
 
+    @property
+    def retriever_fingerprint(self) -> str:
+        """The embedder and the corpus together: what "the same retriever" means.
+
+        Eval contexts compare this. The embedder alone was not enough: an index
+        rebuilt from a different corpus with the same embedder passed every
+        comparability check, and the reports it produced looked comparable.
+        """
+        return f"{self.embedder_fingerprint}-{self.corpus_fingerprint}"
+
     @classmethod
     def create(
         cls,
@@ -107,6 +132,7 @@ class IndexMeta(BaseModel):
         index_type: str,
         spec: EmbedderSpec,
         n_vectors: int,
+        corpus_fingerprint: str,
         hnsw_m: int | None = None,
         ef_construction: int | None = None,
         ef_search: int | None = None,
@@ -116,6 +142,7 @@ class IndexMeta(BaseModel):
             index_type=index_type,
             embedder_fingerprint=spec.fingerprint,
             embedder_model=spec.model_name,
+            corpus_fingerprint=corpus_fingerprint,
             dim=spec.dim,
             normalize=spec.normalize,
             n_vectors=n_vectors,
@@ -227,7 +254,12 @@ class BruteForceIndex:
         spec: EmbedderSpec,
     ) -> BruteForceIndex:
         _validate_build_inputs(vectors, doc_ids, spec)
-        meta = IndexMeta.create(index_type="brute", spec=spec, n_vectors=vectors.shape[0])
+        meta = IndexMeta.create(
+            index_type="brute",
+            spec=spec,
+            n_vectors=vectors.shape[0],
+            corpus_fingerprint=fingerprint_corpus(doc_ids),
+        )
         return cls(np.asarray(vectors, dtype=np.float32), doc_ids, meta)
 
     def search(self, queries: NDArray[np.float32], k: int) -> list[list[IndexHit]]:
@@ -315,6 +347,7 @@ class FaissHnswIndex:  # pragma: no cover - requires the retrieval extra
             index_type="hnsw",
             spec=spec,
             n_vectors=vectors.shape[0],
+            corpus_fingerprint=fingerprint_corpus(doc_ids),
             hnsw_m=m,
             ef_construction=ef_construction,
             ef_search=ef_search,

@@ -135,6 +135,7 @@ class HealthResponse(BaseModel):
     index_type: str
     embedder_model: str
     embedder_fingerprint: str
+    corpus_fingerprint: str
     dim: int
     n_vectors: int
     n_docs: int
@@ -240,6 +241,7 @@ def handle_health(meta: IndexMeta, n_docs: int) -> HealthResponse:
         index_type=meta.index_type,
         embedder_model=meta.embedder_model,
         embedder_fingerprint=meta.embedder_fingerprint,
+        corpus_fingerprint=meta.corpus_fingerprint,
         dim=meta.dim,
         n_vectors=meta.n_vectors,
         n_docs=n_docs,

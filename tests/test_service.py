@@ -67,7 +67,9 @@ SPEC = EmbedderSpec(model_name="wire-test", dim=4, normalize=True)
 
 
 def make_meta(n_vectors: int = 3) -> IndexMeta:
-    return IndexMeta.create(index_type="brute", spec=SPEC, n_vectors=n_vectors)
+    return IndexMeta.create(
+        index_type="brute", spec=SPEC, n_vectors=n_vectors, corpus_fingerprint="c0ffee"
+    )
 
 
 class StubRetriever:
