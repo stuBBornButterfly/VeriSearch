@@ -28,14 +28,18 @@ from verisearch.faithfulness.claims import (
 from verisearch.faithfulness.nli import (
     ClaimVerdict,
     NliError,
+    NliFaithfulnessScorer,
     NliLabel,
     NliSpec,
     TransformersNliScorer,
     best_verdict,
     build_pairs,
+    check_claim_fits,
     faithfulness_score,
     resolve_label_order,
+    verdicts_for,
 )
+from verisearch.types import Entailment, FaithfulnessScorer, Passage
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -262,11 +266,10 @@ def test_faithfulness_score(labels: Sequence[NliLabel], expected: float) -> None
     assert faithfulness_score(verdicts) == expected
 
 
-def test_faithfulness_score_with_no_claims_is_an_open_decision_not_a_default() -> None:
-    """Baking a value in here would quietly settle a reward-design decision that
-    belongs to both owners - it is DECIDE #4 on the types proposal."""
-    with pytest.raises(NliError, match="undefined with no claims"):
-        faithfulness_score([])
+def test_faithfulness_score_with_no_claims_is_zero() -> None:
+    """Decided on #2 (`FaithfulnessResult.score`): 1.0 would pay an answer for
+    saying nothing checkable."""
+    assert faithfulness_score([]) == 0.0
 
 
 def test_unsupported_rate_is_the_complement() -> None:
@@ -441,3 +444,142 @@ def test_second_load_is_a_no_op_once_a_model_is_set() -> None:
     scorer._model = object()  # type: ignore[assignment]
     scorer._load()
     assert scorer._model is not None
+
+
+# ---------------------------------------------------------------------------
+# NliFaithfulnessScorer - the contract the reward and eval call
+# ---------------------------------------------------------------------------
+
+
+class FakeChecker:
+    """Verdicts by keyword: a claim containing "true" is entailed by the passage
+    at `support`, one containing "false" is contradicted, anything else neutral."""
+
+    def __init__(self, support: int = 0) -> None:
+        self.support = support
+        self.calls: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+
+    def check_claims(
+        self, claims: Sequence[str], passage_texts: Sequence[str]
+    ) -> tuple[ClaimVerdict, ...]:
+        self.calls.append((tuple(claims), tuple(passage_texts)))
+        verdicts = []
+        for claim in claims:
+            if "true" in claim:
+                label, p = NliLabel.ENTAILMENT, 0.9
+            elif "false" in claim:
+                label, p = NliLabel.CONTRADICTION, 0.05
+            else:
+                label, p = NliLabel.NEUTRAL, 0.2
+            verdicts.append(
+                ClaimVerdict(
+                    claim=claim,
+                    label=label,
+                    entailment_probability=p,
+                    best_passage_index=self.support,
+                )
+            )
+        return tuple(verdicts)
+
+
+PASSAGES = (
+    Passage(doc_id="d0", title="Ada Lovelace", text="Ada Lovelace wrote the notes."),
+    Passage(doc_id="d1", title="Analytical Engine", text="Babbage designed the engine."),
+)
+
+
+def test_the_adapter_implements_the_shared_contract() -> None:
+    scorer: FaithfulnessScorer = NliFaithfulnessScorer(FakeChecker())
+    assert scorer.score("This is true.", PASSAGES).score == 1.0
+
+
+def test_an_entailed_claim_names_the_passage_that_supports_it() -> None:
+    result = NliFaithfulnessScorer(FakeChecker(support=1)).score(
+        "One is true. Two is false. Three is vague.", PASSAGES
+    )
+    labels = [claim.label for claim in result.claims]
+    assert labels == [Entailment.ENTAILED, Entailment.CONTRADICTED, Entailment.NEUTRAL]
+    assert [claim.supporting_doc_ids for claim in result.claims] == [("d1",), (), ()]
+    assert result.score == pytest.approx(1 / 3)
+    assert result.unsupported_rate == pytest.approx(2 / 3)
+
+
+def test_the_checker_sees_every_claim_against_the_passage_texts() -> None:
+    checker = FakeChecker()
+    NliFaithfulnessScorer(checker).score("One is true. Two is false.", PASSAGES)
+    assert checker.calls == [(("One is true.", "Two is false."), tuple(p.text for p in PASSAGES))]
+
+
+@pytest.mark.parametrize("answer", ["", "   ", "?!"])
+def test_an_answer_with_nothing_checkable_scores_zero_and_is_unmeasured(answer: str) -> None:
+    """Decided on #2: score 0.0, and `unsupported_rate` None rather than a
+    perfect 0.0. The model is never asked."""
+    checker = FakeChecker()
+    result = NliFaithfulnessScorer(checker).score(answer, PASSAGES)
+    assert result.claims == ()
+    assert result.score == 0.0
+    assert result.unsupported_rate is None
+    assert checker.calls == []
+
+
+def test_claims_with_nothing_retrieved_are_unsupported() -> None:
+    """Section 6's "answer from parametric memory" hack earns no faithfulness:
+    with no passage, nothing can support a claim."""
+    checker = FakeChecker()
+    result = NliFaithfulnessScorer(checker).score("This is true.", ())
+    assert [claim.label for claim in result.claims] == [Entailment.NEUTRAL]
+    assert result.score == 0.0
+    assert result.unsupported_rate == 1.0
+    assert checker.calls == []
+
+
+def test_a_checker_that_drops_a_claim_is_refused() -> None:
+    class Short(FakeChecker):
+        def check_claims(
+            self, claims: Sequence[str], passage_texts: Sequence[str]
+        ) -> tuple[ClaimVerdict, ...]:
+            return super().check_claims(claims, passage_texts)[:-1]
+
+    with pytest.raises(NliError, match="1 verdicts for 2 claims"):
+        NliFaithfulnessScorer(Short()).score("One is true. Two is true.", PASSAGES)
+
+
+def test_verdicts_for_asks_with_the_passage_as_premise() -> None:
+    seen: list[list[tuple[str, str]]] = []
+
+    def probabilities(pairs: Sequence[tuple[str, str]]) -> list[list[float]]:
+        seen.append(list(pairs))
+        return [
+            [0.9, 0.05, 0.05] if "Lovelace" in premise else [0.1, 0.8, 0.1] for premise, _ in pairs
+        ]
+
+    order = resolve_label_order(MORITZ_ORDER)
+    verdicts = verdicts_for(
+        ["She wrote it."], [p.text for p in PASSAGES], probabilities, order, threshold=0.5
+    )
+    assert seen == [[(PASSAGES[0].text, "She wrote it."), (PASSAGES[1].text, "She wrote it.")]]
+    assert verdicts[0].label is NliLabel.ENTAILMENT
+    assert verdicts[0].best_passage_index == 0
+
+
+def test_verdicts_for_refuses_no_claims() -> None:
+    with pytest.raises(NliError, match="no claims to check"):
+        verdicts_for(
+            [], ["a passage"], lambda pairs: [], resolve_label_order(MORITZ_ORDER), threshold=0.5
+        )
+
+
+@pytest.mark.parametrize(("tokens", "ok"), [(100, True), (511, True), (512, False), (900, False)])
+def test_a_claim_too_long_to_fit_is_an_error_not_a_trim(tokens: int, ok: bool) -> None:
+    if ok:
+        check_claim_fits(tokens, 512)
+    else:
+        with pytest.raises(NliError, match="cannot be checked without cutting the claim"):
+            check_claim_fits(tokens, 512)
+
+
+def test_the_device_is_not_part_of_the_fingerprint() -> None:
+    """It changes the speed, not the verdicts, so a CPU run and a GPU run of the
+    same scorer report comparable numbers."""
+    assert NliSpec().device == "cpu"
+    assert NliSpec(device="cuda").fingerprint == NliSpec().fingerprint

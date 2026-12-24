@@ -35,14 +35,20 @@ from __future__ import annotations
 import hashlib
 import json
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from types import ModuleType
+from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from verisearch.faithfulness.claims import DEFAULT_MAX_CLAIMS, extract_claims
+from verisearch.types import Claim, Entailment, FaithfulnessResult
+
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import transformers
+
+    from verisearch.types import Passage
 
 # PROJECT.md section 5 names the class of model, not the checkpoint. base.yaml
 # proposes MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli. Unpinned until it has
@@ -94,6 +100,10 @@ class NliSpec(BaseModel):
     entailment_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     max_length: int = Field(default=DEFAULT_MAX_LENGTH, ge=16)
     batch_size: int = Field(default=DEFAULT_BATCH_SIZE, ge=1)
+    # Where the model runs: "cpu", or "cuda" to share the card. Training scores
+    # on the CPU, so the GPU stays with vLLM and the trainer (finding B on #31).
+    # Not in the fingerprint: it changes the speed, not the verdicts.
+    device: str = Field(default="cpu", min_length=1)
 
     @property
     def fingerprint(self) -> str:
@@ -248,17 +258,106 @@ def best_verdict(
 def faithfulness_score(verdicts: Sequence[ClaimVerdict]) -> float:
     """Fraction of claims entailed. PROJECT.md section 6, the `w_a` term.
 
-    Raises on an empty input. An answer with no checkable claims is a real
-    state, and what it scores is still an open question on the contract
-    proposal - baking a default in here would quietly settle a reward-design
-    decision that belongs to both owners.
+    0.0 with no claims, as decided on #2 (`FaithfulnessResult.score` in
+    `types.py`): 1.0 would pay an answer for saying nothing checkable.
     """
     if not verdicts:
-        raise NliError(
-            "faithfulness_score is undefined with no claims; see the open DECIDE on "
-            "FaithfulnessResult.score in the types proposal"
-        )
+        return 0.0
     return sum(1 for verdict in verdicts if verdict.entailed) / len(verdicts)
+
+
+def verdicts_for(
+    claims: Sequence[str],
+    passage_texts: Sequence[str],
+    probabilities: Callable[[Sequence[tuple[str, str]]], list[list[float]]],
+    label_order: Sequence[NliLabel],
+    *,
+    threshold: float,
+) -> tuple[ClaimVerdict, ...]:
+    """One verdict per claim: its best passage, under `best_verdict`'s rule.
+
+    `probabilities` is the model's forward pass. Taking it as a function keeps
+    every decision here testable without torch.
+    """
+    if not claims:
+        raise NliError("no claims to check")
+    return tuple(
+        best_verdict(
+            claim,
+            probabilities(build_pairs(claim, passage_texts)),
+            label_order,
+            threshold=threshold,
+        )
+        for claim in claims
+    )
+
+
+def check_claim_fits(n_claim_tokens: int, max_length: int) -> None:
+    """Refuse a claim that alone does not fit the model's input.
+
+    Truncation cuts only the passage (`only_first`): the claim is the thing
+    being judged, and a cut claim would be judged on words it never had. So a
+    claim too long to fit is an error rather than something to trim.
+    """
+    if n_claim_tokens >= max_length:
+        raise NliError(
+            f"a claim of {n_claim_tokens} tokens does not fit max_length={max_length} with "
+            f"any passage beside it; it cannot be checked without cutting the claim"
+        )
+
+
+_ENTAILMENT_OF = {
+    NliLabel.ENTAILMENT: Entailment.ENTAILED,
+    NliLabel.NEUTRAL: Entailment.NEUTRAL,
+    NliLabel.CONTRADICTION: Entailment.CONTRADICTED,
+}
+
+
+class ClaimChecker(Protocol):
+    """What `NliFaithfulnessScorer` needs: verdicts for claims against passages."""
+
+    def check_claims(
+        self, claims: Sequence[str], passage_texts: Sequence[str]
+    ) -> tuple[ClaimVerdict, ...]: ...
+
+
+class NliFaithfulnessScorer:
+    """`types.FaithfulnessScorer` over an NLI checker. What the reward and eval call.
+
+    Splits the answer into claims, checks each against the retrieved passages,
+    and records which passage supports an entailed claim. Two cases never reach
+    the model: an answer with nothing checkable scores 0.0 with no claims, as
+    decided on #2; and claims with no retrieved passage are all NEUTRAL, since
+    nothing was retrieved that could support them - the "answer from memory"
+    hack in section 6 earns no faithfulness.
+    """
+
+    def __init__(self, checker: ClaimChecker, *, max_claims: int = DEFAULT_MAX_CLAIMS) -> None:
+        self._checker = checker
+        self._max_claims = max_claims
+
+    def score(self, answer: str, passages: Sequence[Passage]) -> FaithfulnessResult:
+        claims = extract_claims(answer, max_claims=self._max_claims)
+        if not claims:
+            return FaithfulnessResult(claims=(), score=0.0)
+        if not passages:
+            unsupported = tuple(Claim(text=claim, label=Entailment.NEUTRAL) for claim in claims)
+            return FaithfulnessResult(claims=unsupported, score=0.0)
+
+        verdicts = self._checker.check_claims(claims, [passage.text for passage in passages])
+        if len(verdicts) != len(claims):
+            raise NliError(f"{len(verdicts)} verdicts for {len(claims)} claims")
+        scored = tuple(
+            Claim(
+                text=verdict.claim,
+                label=_ENTAILMENT_OF[verdict.label],
+                supporting_doc_ids=(
+                    (passages[verdict.best_passage_index].doc_id,) if verdict.entailed else ()
+                ),
+            )
+            for verdict in verdicts
+        )
+        return FaithfulnessResult(claims=scored, score=faithfulness_score(verdicts))
 
 
 class TransformersNliScorer:
@@ -301,6 +400,7 @@ class TransformersNliScorer:
         model = AutoModelForSequenceClassification.from_pretrained(  # pragma: no cover
             self.spec.model_name
         )
+        model.to(self.spec.device)  # pragma: no cover
         model.eval()  # pragma: no cover
         self._model = model  # pragma: no cover
         # Read the order off the checkpoint. Never assume it.
@@ -323,11 +423,20 @@ class TransformersNliScorer:
                 "TransformersNliScorer needs the retrieval extra: uv pip install -e '.[retrieval]'"
             ) from exc
 
+        return self._forward(torch, pairs)  # pragma: no cover - needs the extra
+
+    def _forward(  # pragma: no cover - needs the [retrieval] extra and the model
+        self, torch: ModuleType, pairs: Sequence[tuple[str, str]]
+    ) -> list[list[float]]:
+        """Tokenize, run the model on `spec.device`, softmax. No decisions here."""
         self._load()
         tokenizer = self._tokenizer
         model = self._model
         if tokenizer is None or model is None:
             raise NliError("model was not loaded")
+
+        for claim in {hypothesis for _, hypothesis in pairs}:
+            check_claim_fits(len(tokenizer(claim)["input_ids"]), self.spec.max_length)
 
         rows: list[list[float]] = []
         for start in range(0, len(pairs), self.spec.batch_size):
@@ -335,11 +444,12 @@ class TransformersNliScorer:
             encoded = tokenizer(
                 [premise for premise, _ in batch],
                 [hypothesis for _, hypothesis in batch],
-                truncation=True,
+                # Cut the passage, never the claim being judged.
+                truncation="only_first",
                 max_length=self.spec.max_length,
                 padding=True,
                 return_tensors="pt",
-            )
+            ).to(self.spec.device)
             with torch.no_grad():
                 logits = model(**encoded).logits
             rows.extend(torch.softmax(logits, dim=-1).tolist())
@@ -353,16 +463,10 @@ class TransformersNliScorer:
         """Score every claim against every passage. Offline, batched."""
         if not claims:
             raise NliError("no claims to check")
-        order = self.label_order
-        verdicts: list[ClaimVerdict] = []
-        for claim in claims:
-            pairs = build_pairs(claim, passage_texts)
-            verdicts.append(
-                best_verdict(
-                    claim,
-                    self._probabilities(pairs),
-                    order,
-                    threshold=self.spec.entailment_threshold,
-                )
-            )
-        return tuple(verdicts)
+        return verdicts_for(
+            claims,
+            passage_texts,
+            self._probabilities,
+            self.label_order,
+            threshold=self.spec.entailment_threshold,
+        )
