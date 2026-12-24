@@ -11,17 +11,20 @@
 # `Config.with_lambda`, so the only difference between the four runs is this one
 # float - which is the whole claim the frontier plot makes.
 #
-# Scope note: this is four 3B training runs. If the GPU budget does not stretch
-# that far, cut values from the middle and keep 0.0 and 0.1 - a two-point
-# frontier with the endpoints still shows the trade-off. Dropping 0.0 does not
-# work and `SweepSpec` refuses it: every other point is read relative to the
-# un-penalised run.
+# Model size (decision B7, 2026-12-24): 1.5B, not the 3B PROJECT.md section 11
+# names for P4. The runs happen on a 12 GB RTX 3060, where 3B does not fit beside
+# colocated vLLM without 4-bit, and Dhrubo's measurements on 16 GB pointed the
+# same way. The report states the deviation. gpu_12gb.yaml is part of the base so
+# every point's resolved config records how it was run.
+#
+# Dropping 0.0 does not work and `SweepSpec` refuses it: every other point is
+# read relative to the un-penalised run. Criterion 7 needs all four.
 
 name: lambda_frontier
 
 base:
   - configs/base.yaml
-  - configs/train_3b.yaml
+  - configs/gpu_12gb.yaml
 
 lambdas:
   - 0.0
