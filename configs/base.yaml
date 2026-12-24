@@ -30,6 +30,11 @@ retrieval:
   index_type: hnsw
   top_k: 3
   service_url: http://127.0.0.1:8000
+  # Measured 2026-12-24 (results/tables/retrieval_checks_*.md, 1,000 dev
+  # questions each): at the depth one-passage-per-page fetches, HNSW recall
+  # against exact search was 0.79 (2Wiki) and 0.92 (HotpotQA) at the build
+  # default of 64, and 0.98 and 0.99 at 1024, for about 2.4 ms a query.
+  ef_search: 1024
 
 faithfulness:
   # Exact checkpoint not fixed yet - decide at P2, then pin here.

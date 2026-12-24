@@ -1,0 +1,106 @@
+{
+  "retriever_fingerprint": "de2d9bdcc12d-e7b67c849d5f578f",
+  "examples": "data/processed/hotpotqa_dev.jsonl",
+  "n_queries": 1000,
+  "seed": 42,
+  "k": 3,
+  "one_per_page_depth": 12,
+  "configured_ef_search": 1024,
+  "ef": [
+    {
+      "ef_search": 16,
+      "depth": 3,
+      "recall_vs_exact": 0.785,
+      "ms_per_query": 0.46758998799850815
+    },
+    {
+      "ef_search": 16,
+      "depth": 12,
+      "recall_vs_exact": 0.76825,
+      "ms_per_query": 0.0911989119995269
+    },
+    {
+      "ef_search": 32,
+      "depth": 3,
+      "recall_vs_exact": 0.8663333333333333,
+      "ms_per_query": 0.12015050800073368
+    },
+    {
+      "ef_search": 32,
+      "depth": 12,
+      "recall_vs_exact": 0.8570833333333333,
+      "ms_per_query": 0.13595877300031134
+    },
+    {
+      "ef_search": 64,
+      "depth": 3,
+      "recall_vs_exact": 0.92,
+      "ms_per_query": 0.2010541279996687
+    },
+    {
+      "ef_search": 64,
+      "depth": 12,
+      "recall_vs_exact": 0.92175,
+      "ms_per_query": 0.22280851200048346
+    },
+    {
+      "ef_search": 128,
+      "depth": 3,
+      "recall_vs_exact": 0.9506666666666667,
+      "ms_per_query": 0.35041291500056104
+    },
+    {
+      "ef_search": 128,
+      "depth": 12,
+      "recall_vs_exact": 0.9535,
+      "ms_per_query": 0.3655777690000832
+    },
+    {
+      "ef_search": 256,
+      "depth": 3,
+      "recall_vs_exact": 0.9693333333333334,
+      "ms_per_query": 0.6400255070002459
+    },
+    {
+      "ef_search": 256,
+      "depth": 12,
+      "recall_vs_exact": 0.97675,
+      "ms_per_query": 0.6529540130013629
+    },
+    {
+      "ef_search": 512,
+      "depth": 3,
+      "recall_vs_exact": 0.982,
+      "ms_per_query": 1.167364599999928
+    },
+    {
+      "ef_search": 512,
+      "depth": 12,
+      "recall_vs_exact": 0.9899166666666667,
+      "ms_per_query": 1.1678323200012528
+    },
+    {
+      "ef_search": 1024,
+      "depth": 3,
+      "recall_vs_exact": 0.9866666666666667,
+      "ms_per_query": 2.17943591599942
+    },
+    {
+      "ef_search": 1024,
+      "depth": 12,
+      "recall_vs_exact": 0.99375,
+      "ms_per_query": 2.225749290000749
+    }
+  ],
+  "instruction": [
+    {
+      "query_instruction": null,
+      "gold_page_recall": 0.6545
+    },
+    {
+      "query_instruction": "Represent this sentence for searching relevant passages: ",
+      "gold_page_recall": 0.6625
+    }
+  ],
+  "distinct_page_rate": 1.0
+}

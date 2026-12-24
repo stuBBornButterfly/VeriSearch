@@ -452,18 +452,34 @@ def test_serve_retrieval_hands_the_checked_inputs_to_the_server(
     [retrieval] extra, so they are replaced here; what reaches them is checked."""
     import verisearch.cli as cli
 
-    seen: list[tuple[Path, Path, str, int]] = []
+    seen: list[tuple[Path, Path, str, int, int | None]] = []
 
     def fake_serve(
-        index_dir: Path, corpus: Path, spec: EmbedderSpec, meta: object, host: str, port: int
+        index_dir: Path,
+        corpus: Path,
+        spec: EmbedderSpec,
+        meta: object,
+        host: str,
+        port: int,
+        ef_search: int | None,
     ) -> int:
         assert spec == SPEC
-        seen.append((index_dir, corpus, host, port))
+        seen.append((index_dir, corpus, host, port, ef_search))
         return 0
 
     monkeypatch.setattr(cli, "_serve", fake_serve)
     assert main(serve_retrieval_argv(tmp_path)) == 0
-    assert seen == [(tmp_path / "index", tmp_path / "corpus.jsonl", "127.0.0.1", 8000)]
+    ef = load_config().retrieval.ef_search
+    assert seen == [(tmp_path / "index", tmp_path / "corpus.jsonl", "127.0.0.1", 8000, ef)]
+
+
+def test_serve_retrieval_plans_the_configured_search_depth(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """efSearch is search-time, so the config sets it without a rebuild, and the
+    plan says what the index was built with too."""
+    assert main(["--plan", *serve_retrieval_argv(tmp_path)]) == 0
+    assert f"efSearch    {load_config().retrieval.ef_search}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("url", ["https://127.0.0.1:8000", "http://127.0.0.1", "127.0.0.1:8000"])
@@ -1809,3 +1825,91 @@ def test_sweep_points_on_a_broken_manifest_says_so(
     bad.write_text("name: x\nlambdas: [0.1]\n", encoding="utf-8")
     assert main(["sweep-points", "--manifest", str(bad)]) == 2
     assert capsys.readouterr().err.startswith("error:")
+
+
+# ---------------------------------------------------------------------------
+# retrieval-check - C1, before any result depends on the index
+# ---------------------------------------------------------------------------
+
+
+def retrieval_check_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "retrieval-check",
+        "--index",
+        str(build_real_index(tmp_path / "index")),
+        "--corpus",
+        str(write_corpus_file(tmp_path / "corpus.jsonl")),
+        "--examples",
+        str(write_examples(tmp_path / "dev.jsonl", n=5)),
+        "--n",
+        "3",
+        "--model",
+        SPEC.model_name,
+        "--dim",
+        str(SPEC.dim),
+        "--out",
+        str(tmp_path / "checks.json"),
+        *extra,
+    ]
+
+
+def test_retrieval_check_plans_on_the_index_it_was_given(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--plan", *retrieval_check_argv(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert f"retriever   {load_meta(tmp_path / 'index').retriever_fingerprint}" in out
+    assert "questions   3 from" in out
+    assert "nothing measured" in out
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (("--n", "9"), "found 5"),
+        (("--ef", "0"), "every --ef must be at least 1"),
+        (("--k", "0"), "every --ef must be at least 1"),
+    ],
+)
+def test_retrieval_check_refuses_an_impossible_request(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], change: tuple[str, str], message: str
+) -> None:
+    assert main(["--plan", *retrieval_check_argv(tmp_path, *change)]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_retrieval_check_refuses_an_embedder_the_index_was_not_built_with(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = retrieval_check_argv(tmp_path)
+    at = argv.index("--model")
+    del argv[at : at + 2]
+    assert main(["--plan", *argv]) == 2
+    assert "rebuild the index" in capsys.readouterr().err
+
+
+def test_retrieval_check_without_the_corpus_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = retrieval_check_argv(tmp_path)
+    argv[argv.index("--corpus") + 1] = str(tmp_path / "absent.jsonl")
+    assert main(["--plan", *argv]) == 2
+    assert "corpus file not found" in capsys.readouterr().err
+
+
+def test_retrieval_check_hands_the_sample_to_the_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import verisearch.cli as cli
+
+    seen: list[int] = []
+
+    def fake_measure(*args: object) -> int:
+        sample = args[-1]
+        assert isinstance(sample, list)
+        seen.append(len(sample))
+        return 0
+
+    monkeypatch.setattr(cli, "_measure_retrieval", fake_measure)
+    assert main(retrieval_check_argv(tmp_path)) == 0
+    assert seen == [3]

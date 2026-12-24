@@ -86,6 +86,17 @@ from verisearch.eval.harness import (
 from verisearch.eval.policy import PolicyError, Sampling, VllmHttpPolicy
 from verisearch.eval.regression import RegressionStatus, check_regression, regression_set
 from verisearch.eval.runners import runner_for
+from verisearch.retrieval.checks import (
+    BGE_QUERY_INSTRUCTION,
+    CheckError,
+    EfPoint,
+    InstructionPoint,
+    PrefixedQueries,
+    RetrievalCheckReport,
+    distinct_page_rate,
+    gold_page_recall,
+    sample_examples,
+)
 from verisearch.retrieval.client import InMemoryDocStore, RetrievalError
 from verisearch.retrieval.embedder import DEFAULT_BATCH_SIZE, EmbedderError, EmbedderSpec
 from verisearch.retrieval.index import (
@@ -349,13 +360,16 @@ def serve_retrieval(args: argparse.Namespace) -> int:
     print(f"index       {index_dir} ({meta.index_type}, {meta.n_vectors} vectors)")
     print(f"embedder    {meta.embedder_model} fingerprint={meta.embedder_fingerprint}")
     print(f"corpus      {corpus_path} fingerprint={meta.corpus_fingerprint}")
+    ef_search = config.retrieval.ef_search
+    built = "" if meta.ef_search is None else f" (index built with {meta.ef_search})"
+    print(f"efSearch    {ef_search if ef_search is not None else meta.ef_search}{built}")
     print(f"serving     http://{host}:{port} (retrieval.service_url)")
 
     if args.plan:
         print("\nplan only, nothing started. Drop --plan to serve.")
         return 0
 
-    return _serve(index_dir, corpus_path, spec, meta, host, port)
+    return _serve(index_dir, corpus_path, spec, meta, host, port, ef_search)
 
 
 def _host_and_port(url: str) -> tuple[str, int]:
@@ -373,6 +387,7 @@ def _serve(  # pragma: no cover - needs the [retrieval] extra and a built index
     meta: IndexMeta,
     host: str,
     port: int,
+    ef_search: int | None,
 ) -> int:
     """Load the index, the documents and the embedder, then block serving.
 
@@ -382,17 +397,137 @@ def _serve(  # pragma: no cover - needs the [retrieval] extra and a built index
     import uvicorn
 
     from verisearch.retrieval.client import LocalRetriever, load_doc_store
-    from verisearch.retrieval.index import load_index
+    from verisearch.retrieval.index import FaissHnswIndex, load_index
     from verisearch.retrieval.service import create_app
 
     try:
-        retriever = LocalRetriever(
-            load_index(index_dir, spec), _load_embedder(spec), load_doc_store(corpus_path)
-        )
+        index = load_index(index_dir, spec)
+        in_force: int | None = None
+        if isinstance(index, FaissHnswIndex):
+            if ef_search is not None:
+                index.set_ef_search(ef_search)
+            in_force = index.ef_search
+        retriever = LocalRetriever(index, _load_embedder(spec), load_doc_store(corpus_path))
     except _EXPECTED as exc:
         return _fail(str(exc))
-    print(f"ready       {retriever.n_docs} documents")
-    uvicorn.run(create_app(retriever, meta, retriever.n_docs), host=host, port=port)
+    print(f"ready       {retriever.n_docs} documents, efSearch {in_force}", flush=True)
+    app = create_app(retriever, meta, retriever.n_docs, ef_search=in_force)
+    uvicorn.run(app, host=host, port=port)
+    return 0
+
+
+def retrieval_check(args: argparse.Namespace) -> int:
+    """C1: measure the built index before any result depends on it.
+
+    HNSW recall against exact search at each `--ef`, at depth k and at the
+    one-passage-per-page depth; the BGE query instruction on and off; and the
+    rate of searches returning k distinct pages. See `retrieval/checks.py`.
+    """
+    index_dir = Path(args.index)
+    corpus_path = Path(args.corpus)
+    spec = _spec_from_args(args)
+    try:
+        config = load_config(*args.config)
+        meta = load_meta(index_dir)
+        check_compatible(meta, spec)
+        if not corpus_path.is_file():
+            raise CheckError(f"corpus file not found: {corpus_path}")
+        if args.k < 1 or any(ef < 1 for ef in args.ef):
+            raise CheckError(f"k and every --ef must be at least 1, got k={args.k}, ef={args.ef}")
+        sample = sample_examples(load_jsonl(Path(args.examples)), args.n, args.seed)
+    except (*_EXPECTED, CheckError) as exc:
+        return _fail(str(exc))
+
+    print(f"index       {index_dir} ({meta.index_type}, {meta.n_vectors} vectors)")
+    print(f"retriever   {meta.retriever_fingerprint}")
+    print(f"questions   {len(sample)} from {args.examples} (seed {args.seed})")
+    configured = config.retrieval.ef_search or meta.ef_search or args.ef[0]
+    print(f"efSearch    {' '.join(str(ef) for ef in args.ef)} (configured {configured})")
+    print(f"output      {args.out}")
+    if args.plan:
+        print("\nplan only, nothing measured. Drop --plan to run the checks.")
+        return 0
+    return _measure_retrieval(args, index_dir, corpus_path, spec, meta, configured, sample)
+
+
+def _measure_retrieval(  # pragma: no cover - needs faiss, the embedder and the real index
+    args: argparse.Namespace,
+    index_dir: Path,
+    corpus_path: Path,
+    spec: EmbedderSpec,
+    meta: IndexMeta,
+    configured: int,
+    sample: Sequence[QAExample],
+) -> int:
+    """Load, time and count. Every number is decided in `retrieval/checks.py`.
+
+    Gold-page recall and distinct pages are measured at the configured
+    efSearch, the depth the service searches with.
+    """
+    import time
+
+    from verisearch.retrieval.client import LocalRetriever, load_doc_store
+    from verisearch.retrieval.index import FaissHnswIndex, load_index, recall_against_oracle
+
+    index = load_index(index_dir, spec)
+    if not isinstance(index, FaissHnswIndex):
+        return _fail(f"{index_dir} is a {meta.index_type} index; these checks measure HNSW")
+    embedder = _load_embedder(spec)
+    docs = load_doc_store(corpus_path)
+    questions = [example.question for example in sample]
+    queries = embedder.encode_queries(questions)
+    oracle = BruteForceIndex(index.vectors(), index.doc_ids, meta)
+    depth = args.k * docs.max_versions_per_page
+
+    points: list[EfPoint] = []
+    for ef in args.ef:
+        index.set_ef_search(ef)
+        for at in sorted({args.k, depth}):
+            start = time.perf_counter()
+            index.search(queries, at)
+            elapsed = time.perf_counter() - start
+            recall = recall_against_oracle(index, oracle, queries, at)
+            points.append(
+                EfPoint(
+                    ef_search=ef,
+                    depth=at,
+                    recall_vs_exact=recall,
+                    ms_per_query=1000 * elapsed / len(questions),
+                )
+            )
+    index.set_ef_search(configured)
+
+    instruction: list[InstructionPoint] = []
+    distinct = 0.0
+    for prefix in (None, BGE_QUERY_INSTRUCTION):
+        query_embedder = embedder if prefix is None else PrefixedQueries(embedder, prefix)
+        results = LocalRetriever(index, query_embedder, docs).search_batch(questions, args.k)
+        instruction.append(
+            InstructionPoint(
+                query_instruction=prefix, gold_page_recall=gold_page_recall(results, sample)
+            )
+        )
+        if prefix is None:
+            distinct = distinct_page_rate(results, args.k)
+
+    report = RetrievalCheckReport(
+        retriever_fingerprint=meta.retriever_fingerprint,
+        examples=str(args.examples),
+        n_queries=len(sample),
+        seed=args.seed,
+        k=args.k,
+        one_per_page_depth=depth,
+        configured_ef_search=configured,
+        ef=tuple(points),
+        instruction=tuple(instruction),
+        distinct_page_rate=distinct,
+    )
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    out.with_suffix(".md").write_text(report.table() + "\n", encoding="utf-8")
+    print(report.table())
+    print(f"\nwrote {out} and {out.with_suffix('.md')}")
     return 0
 
 
@@ -509,7 +644,7 @@ def _execute(  # pragma: no cover - needs vllm serve, the retrieval service and 
 
     try:
         retriever = HttpRetriever(config.retrieval.service_url)
-        check_serving(retriever.health(), context)
+        check_serving(retriever.health(), context, ef_search=config.retrieval.ef_search)
         sampling = Sampling()
         policy = VllmHttpPolicy(args.policy_url, model, sampling=sampling)
         nli = NliSpec(
@@ -525,6 +660,7 @@ def _execute(  # pragma: no cover - needs vllm serve, the retrieval service and 
             trained_lambda=trained_lambda,
             sampling=sampling,
             retriever_fingerprint=context.retriever_fingerprint,
+            ef_search=config.retrieval.ef_search,
             config_fingerprint=config.fingerprint,
             nli_model=nli.model_name,
             workers=args.workers,
@@ -957,6 +1093,28 @@ def _add_eval_context(subparsers: argparse._SubParsersAction[argparse.ArgumentPa
     parser.set_defaults(handler=eval_context)
 
 
+def _add_retrieval_check(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "retrieval-check", help="measure a built index: HNSW recall, query instruction, pages"
+    )
+    parser.add_argument("--index", required=True, help="index directory from build-index")
+    parser.add_argument("--corpus", required=True, help="the corpus JSONL the index was built on")
+    parser.add_argument("--examples", required=True, help="questions with gold pages, e.g. dev")
+    parser.add_argument("--n", type=int, default=1000, help="questions to sample")
+    parser.add_argument("--k", type=int, default=3, help="results per search; retrieval.top_k")
+    parser.add_argument("--ef", type=int, nargs="+", default=[16, 32, 64, 128, 256])
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--out", default="results/tables/retrieval_checks.json")
+    parser.add_argument(
+        "--config",
+        nargs="+",
+        default=[str(DEFAULT_CONFIG_PATH)],
+        help="config YAML files; the configured efSearch is retrieval.ef_search",
+    )
+    _add_embedder_args(parser)
+    parser.set_defaults(handler=retrieval_check)
+
+
 def _add_eval_run(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "eval-run", help="run one system over an eval set and write its run directory"
@@ -1091,6 +1249,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_prepare_data(subparsers)
     _add_build_index(subparsers)
     _add_serve_retrieval(subparsers)
+    _add_retrieval_check(subparsers)
     _add_eval_context(subparsers)
     _add_eval_run(subparsers)
     _add_eval_report(subparsers)

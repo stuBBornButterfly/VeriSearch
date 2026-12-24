@@ -140,6 +140,8 @@ class HealthResponse(BaseModel):
     n_vectors: int
     n_docs: int
     built_at: str
+    # The HNSW search depth in force; None for an exact index.
+    ef_search: int | None = None
 
     @property
     def retriever_fingerprint(self) -> str:
@@ -238,8 +240,8 @@ def handle_batch_search(
     )
 
 
-def handle_health(meta: IndexMeta, n_docs: int) -> HealthResponse:
-    """Report what this service is serving."""
+def handle_health(meta: IndexMeta, n_docs: int, *, ef_search: int | None = None) -> HealthResponse:
+    """Report what this service is serving, and how it searches."""
     return HealthResponse(
         ok=True,
         protocol_version=SERVICE_PROTOCOL_VERSION,
@@ -251,6 +253,7 @@ def handle_health(meta: IndexMeta, n_docs: int) -> HealthResponse:
         n_vectors=meta.n_vectors,
         n_docs=n_docs,
         built_at=meta.built_at,
+        ef_search=ef_search,
     )
 
 
@@ -258,6 +261,8 @@ def create_app(  # pragma: no cover - fastapi is in the [retrieval] extra
     retriever: BatchRetriever,
     meta: IndexMeta,
     n_docs: int,
+    *,
+    ef_search: int | None = None,
 ) -> FastAPI:
     """Wire the handlers above into a FastAPI app.
 
@@ -277,7 +282,7 @@ def create_app(  # pragma: no cover - fastapi is in the [retrieval] extra
         ) from exc
 
     def health() -> HealthResponse:
-        return handle_health(meta, n_docs)
+        return handle_health(meta, n_docs, ef_search=ef_search)
 
     def search(request: SearchRequest) -> SearchResponse:
         try:

@@ -636,3 +636,8 @@ def test_any_retriever_satisfies_the_services_batch_protocol() -> None:
     witnessed = batch_witness(retriever)
     assert witnessed is retriever
     assert witnessed.search_batch(["Ada Lovelace"], 1)
+
+
+def test_health_reports_the_search_depth_in_force() -> None:
+    assert handle_health(make_meta(), n_docs=3, ef_search=1024).ef_search == 1024
+    assert handle_health(make_meta(), n_docs=3).ef_search is None
