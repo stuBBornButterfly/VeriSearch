@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from verisearch.config import DEFAULT_CONFIG_PATH, ConfigError, load_config, load_sweep
+from verisearch.config import DEFAULT_CONFIG_PATH, Config, ConfigError, load_config, load_sweep
 from verisearch.data.build_corpus import load_corpus, summarize_corpus
 from verisearch.data.datasets import (
     DATASET_SPECS,
@@ -49,13 +49,17 @@ from verisearch.data.prepare import (
     read_dataset,
     write_prepared,
 )
+from verisearch.env.episode import EpisodeConfig
 from verisearch.eval.baselines import (
     BaselineKind,
     EvalContext,
     EvalError,
+    baseline,
+    check_comparable,
     context_for,
     examples_fingerprint,
 )
+from verisearch.eval.execute import RunIdentity, check_serving, now, run_and_write
 from verisearch.eval.frontier import (
     Frontier,
     diagnose,
@@ -63,8 +67,18 @@ from verisearch.eval.frontier import (
     load_sweep_results,
     pareto_frontier,
 )
-from verisearch.eval.harness import EvalRun, aggregate, load_run, read_results, write_report
+from verisearch.eval.harness import (
+    REPORT_JSON,
+    RESULTS_JSONL,
+    EvalRun,
+    aggregate,
+    load_run,
+    read_results,
+    write_report,
+)
+from verisearch.eval.policy import PolicyError, Sampling, VllmHttpPolicy
 from verisearch.eval.regression import RegressionStatus, check_regression, regression_set
+from verisearch.eval.runners import runner_for
 from verisearch.retrieval.client import InMemoryDocStore, RetrievalError
 from verisearch.retrieval.embedder import DEFAULT_BATCH_SIZE, EmbedderError, EmbedderSpec
 from verisearch.retrieval.index import (
@@ -79,6 +93,7 @@ from verisearch.retrieval.index import (
 )
 from verisearch.serve.benchmark import BenchError, HttpPolicyClient, run_benchmark, write_bench
 from verisearch.serve.server import ServeError
+from verisearch.train.grpo import RESOLVED_CONFIG_FILENAME
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -86,6 +101,7 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
+    from verisearch.data.datasets import QAExample
     from verisearch.retrieval.embedder import SentenceTransformerEmbedder
     from verisearch.retrieval.index import PersistentIndex
 
@@ -96,9 +112,8 @@ DEFAULT_EMBEDDER_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_EMBEDDER_DIM = 384
 
 CONTEXT_FILENAME = "context.json"
-# What `03_eval.sh` writes for every run, and so what a promoted reference holds.
-REPORT_JSON = "report.json"
-RESULTS_JSONL = "results.jsonl"
+# Where `vllm serve` listens: :8000 is the retrieval service's (05_serve_bench.sh).
+DEFAULT_POLICY_URL = "http://127.0.0.1:8001"
 
 # Every expected failure in this module is one of these. Anything else is a bug
 # and should reach the user as a traceback rather than a tidy message.
@@ -371,6 +386,157 @@ def _serve(  # pragma: no cover - needs the [retrieval] extra and a built index
         return _fail(str(exc))
     print(f"ready       {retriever.n_docs} documents")
     uvicorn.run(create_app(retriever, meta, retriever.n_docs), host=host, port=port)
+    return 0
+
+
+def eval_run(args: argparse.Namespace) -> int:
+    """Run one system over an eval set: the step that writes `results.jsonl`.
+
+    Section 8's "identical eval sets with the identical retriever" is checked
+    before a single episode runs: the examples must be the ones `context.json`
+    names, the episode's `top_k` must be the context's, and (once running) the
+    service must be serving the index the context names.
+    """
+    kind = BaselineKind(args.kind)
+    try:
+        config = load_config(*args.config)
+        context = EvalContext.model_validate_json(Path(args.context).read_text(encoding="utf-8"))
+        examples = load_jsonl(Path(args.examples))
+        named = context_for(
+            [example.question_id for example in examples],
+            dataset=context.dataset,
+            split=context.split,
+            retriever_fingerprint=context.retriever_fingerprint,
+            k=context.k,
+        )
+        check_comparable(context, named)
+        episode = EpisodeConfig.from_config(config)
+        if episode.top_k != context.k:
+            raise EvalError(
+                f"episodes retrieve top_k={episode.top_k} but the context was built for "
+                f"k={context.k}; precision@k would describe a different search"
+            )
+        trained_lambda = _checkpoint_lambda(kind, args.checkpoint, config)
+        model = _served_model(kind, args.model, config)
+    except (*_EXPECTED, ValueError) as exc:
+        return _fail(str(exc))
+
+    print(f"system      {kind.value} ({baseline(kind).label})")
+    print(f"examples    {args.examples} ({len(examples)}, {context.dataset} {context.split})")
+    print(f"retriever   {context.retriever_fingerprint}, k={context.k}")
+    print(f"policy      {model} at {args.policy_url}")
+    if args.checkpoint:
+        lam = "-" if trained_lambda is None else f"{trained_lambda:g}"
+        print(f"checkpoint  {args.checkpoint} (trained at lambda={lam})")
+    print(f"scorer      {config.faithfulness.nli_model} on {args.nli_device}")
+    print(f"workers     {args.workers}")
+    print(f"output      {args.out_dir}")
+    if args.plan:
+        print("\nplan only, nothing run. Drop --plan to evaluate.")
+        return 0
+
+    return _execute(args, kind, config, context, examples, episode, model, trained_lambda)
+
+
+def _checkpoint_lambda(kind: BaselineKind, checkpoint: str | None, config: Config) -> float | None:
+    """Check a checkpoint against the kind and this eval; return its trained lambda.
+
+    The lambda comes from the run's own resolved config, never a flag, so a
+    frontier point cannot be labelled with the wrong one. The search budget must
+    match too: it is the denominator of the cost term the policy was trained on.
+    """
+    spec = baseline(kind)
+    if spec.requires_checkpoint and checkpoint is None:
+        raise EvalError(
+            f"{kind.value} evaluates a trained adapter: pass --checkpoint, the training "
+            f"output directory that holds {RESOLVED_CONFIG_FILENAME}"
+        )
+    if not spec.requires_checkpoint:
+        if checkpoint is not None:
+            raise EvalError(f"{kind.value} runs the base model; it takes no --checkpoint")
+        return None
+    path = Path(str(checkpoint)) / RESOLVED_CONFIG_FILENAME
+    try:
+        trained = Config.model_validate_json(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise EvalError(f"no resolved config at {path}: {exc}") from exc
+    if trained.env.search_budget != config.env.search_budget:
+        raise EvalError(
+            f"{path} trained with search_budget={trained.env.search_budget}, this eval "
+            f"runs {config.env.search_budget}; the cost term was normalised by the former"
+        )
+    if trained.model.policy_repo != config.model.policy_repo:
+        raise EvalError(
+            f"{path} is an adapter for {trained.model.policy_repo}, not {config.model.policy_repo}"
+        )
+    return trained.reward.lambda_retrieval_cost if kind is BaselineKind.TRAINED else None
+
+
+def _served_model(kind: BaselineKind, model: str | None, config: Config) -> str:
+    """What to ask vLLM for: the base model, or the name an adapter is served under."""
+    if baseline(kind).requires_checkpoint and model is None:
+        raise EvalError(
+            f"{kind.value} needs --model: the name its adapter is served under "
+            f"(vllm serve --lora-modules NAME=CHECKPOINT/adapter)"
+        )
+    return model if model is not None else config.model.policy_repo
+
+
+def _execute(  # pragma: no cover - needs vllm serve, the retrieval service and the scorer
+    args: argparse.Namespace,
+    kind: BaselineKind,
+    config: Config,
+    context: EvalContext,
+    examples: Sequence[QAExample],
+    episode: EpisodeConfig,
+    model: str,
+    trained_lambda: float | None,
+) -> int:
+    """Build the live policy, retriever and scorer, and run. Wiring only."""
+    from verisearch.faithfulness.nli import (
+        NliFaithfulnessScorer,
+        NliSpec,
+        TransformersNliScorer,
+    )
+    from verisearch.retrieval.client import HttpRetriever
+
+    try:
+        retriever = HttpRetriever(config.retrieval.service_url)
+        check_serving(retriever.health(), context)
+        sampling = Sampling()
+        policy = VllmHttpPolicy(args.policy_url, model, sampling=sampling)
+        nli = NliSpec(
+            model_name=config.faithfulness.nli_model,
+            entailment_threshold=config.faithfulness.entailment_threshold,
+            device=args.nli_device,
+        )
+        identity = RunIdentity(
+            run_name=args.run_name,
+            kind=kind,
+            policy_model=model,
+            checkpoint=args.checkpoint,
+            trained_lambda=trained_lambda,
+            sampling=sampling,
+            retriever_fingerprint=context.retriever_fingerprint,
+            config_fingerprint=config.fingerprint,
+            nli_model=nli.model_name,
+            workers=args.workers,
+            started_at=now(),
+        )
+        run = run_and_write(
+            runner_for(kind, policy, retriever, episode),
+            examples,
+            identity=identity,
+            context=context,
+            out_dir=Path(args.out_dir),
+            scorer=NliFaithfulnessScorer(TransformersNliScorer(nli)),
+            resamples=args.resamples,
+            seed=args.seed,
+        )
+    except (*_EXPECTED, PolicyError) as exc:
+        return _fail(str(exc))
+    print(run.report.summary())
+    print(f"\nwrote {args.out_dir}")
     return 0
 
 
@@ -763,6 +929,33 @@ def _add_eval_context(subparsers: argparse._SubParsersAction[argparse.ArgumentPa
     parser.set_defaults(handler=eval_context)
 
 
+def _add_eval_run(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "eval-run", help="run one system over an eval set and write its run directory"
+    )
+    parser.add_argument("--kind", choices=tuple(kind.value for kind in BaselineKind), required=True)
+    parser.add_argument("--examples", required=True, help="the eval set JSONL")
+    parser.add_argument("--context", required=True, help="context.json from eval-context")
+    parser.add_argument("--run-name", required=True)
+    parser.add_argument("--out-dir", required=True, help="the run directory to write")
+    parser.add_argument(
+        "--config",
+        nargs="+",
+        default=[str(DEFAULT_CONFIG_PATH)],
+        help="config YAML files, merged left to right",
+    )
+    parser.add_argument("--policy-url", default=DEFAULT_POLICY_URL, help="vllm serve's address")
+    parser.add_argument("--model", default=None, help="served name; default model.policy_repo")
+    parser.add_argument(
+        "--checkpoint", default=None, help="training output directory, for sft_only and trained"
+    )
+    parser.add_argument("--workers", type=int, default=16, help="episodes run at once")
+    parser.add_argument("--nli-device", default="cuda", help="where the faithfulness scorer runs")
+    parser.add_argument("--resamples", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.set_defaults(handler=eval_run)
+
+
 def _add_eval_report(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser("eval-report", help="aggregate scored rows into a report")
     parser.add_argument("--results", required=True, help="results JSONL from the harness")
@@ -859,6 +1052,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_build_index(subparsers)
     _add_serve_retrieval(subparsers)
     _add_eval_context(subparsers)
+    _add_eval_run(subparsers)
     _add_eval_report(subparsers)
     _add_frontier(subparsers)
     _add_regression_set(subparsers)

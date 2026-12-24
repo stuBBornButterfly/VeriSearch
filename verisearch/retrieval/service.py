@@ -141,6 +141,11 @@ class HealthResponse(BaseModel):
     n_docs: int
     built_at: str
 
+    @property
+    def retriever_fingerprint(self) -> str:
+        """As `IndexMeta.retriever_fingerprint`: what an eval context records."""
+        return f"{self.embedder_fingerprint}-{self.corpus_fingerprint}"
+
 
 class BatchRetriever(Protocol):
     """What this service needs from a retriever, which is now all of `Retriever`.

@@ -32,6 +32,7 @@ Owner: Ayesha.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -67,6 +68,10 @@ if TYPE_CHECKING:
     from verisearch.types import FaithfulnessScorer
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
+
+# What every run writes, and so what a promoted regression reference holds.
+REPORT_JSON = "report.json"
+RESULTS_JSONL = "results.jsonl"
 
 # The terminations that mean "ran out before answering": section 9's turn limit.
 _RAN_OUT = frozenset({Termination.MAX_TURNS, Termination.SEARCH_BUDGET_EXHAUSTED})
@@ -325,8 +330,14 @@ def evaluate(
     resamples: int = DEFAULT_RESAMPLES,
     confidence: float = DEFAULT_CONFIDENCE,
     seed: int = 42,
+    workers: int = 1,
 ) -> EvalRun:
     """Run every example, score it, and aggregate. The whole eval entry point.
+
+    `workers` runs that many episodes at once; vLLM batches concurrent requests,
+    which is what makes a full test set fit in hours rather than days. Results
+    keep the examples' order whatever finishes first, and scoring runs after,
+    one example at a time, because the NLI scorer is not shared across threads.
 
     `context` is passed in rather than derived here, because it has to be built
     once and shared by every baseline in a comparison - deriving it per run
@@ -341,9 +352,16 @@ def evaluate(
             f"one of them is not the eval set this run is supposed to measure"
         )
 
+    if workers < 1:
+        raise EvalError(f"workers must be at least 1, got {workers}")
+    if workers == 1:
+        trajectories = [runner.run(example) for example in examples]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            trajectories = list(pool.map(runner.run, examples))
     results = tuple(
-        score_example(example, runner.run(example), scorer=scorer, yes_no_strict=yes_no_strict)
-        for example in examples
+        score_example(example, trajectory, scorer=scorer, yes_no_strict=yes_no_strict)
+        for example, trajectory in zip(examples, trajectories, strict=True)
     )
     report = aggregate(
         results,
