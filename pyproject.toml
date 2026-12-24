@@ -18,6 +18,13 @@ authors = [
 # lint/typecheck/unit/integration stages install exactly this plus [dev].
 dependencies = [
     "pydantic>=2.7,<3",
+    # verisearch/config.py's `_YamlLayer` relies on pydantic-settings reading
+    # a source through `__call__`; its `get_field_value` is a stub, as in the
+    # library's own `DefaultSettingsSource`. If a release stops calling
+    # `__call__`, the YAML never reaches `Config`, `load_config` raises
+    # `ConfigError`, and tests/test_config.py fails loudly. Run it before
+    # taking a new minor version or widening this range. Locked at 2.15.0 in
+    # uv.lock.
     "pydantic-settings>=2.2,<3",
     "pyyaml>=6.0,<7",
     "numpy>=1.26,<3",
@@ -42,6 +49,22 @@ retrieval = [
     "uvicorn>=0.30",
 ]
 
+# Downloading the datasets, once, to write data/processed/. Its own extra
+# because `datasets` was only reachable through [train], which pulls vLLM - and
+# vLLM does not install on Windows, so data preparation could not run on the
+# machine that owns it. Still never installed by the PR pipeline.
+data = [
+    "datasets>=2.20",
+]
+
+# Plotting only. Its own extra rather than [dev] because the PR pipeline
+# installs core + [dev] on every build and matplotlib is ~30 MB of wheels for
+# code CI can never exercise: `eval/frontier.py` keeps every decision in pure
+# functions above the figure, and only the lines that draw it need this.
+plot = [
+    "matplotlib>=3.8,<4",
+]
+
 # Dhrubo's half. GPU box only. Never installed in the PR pipeline.
 train = [
     "torch>=2.3",
@@ -51,6 +74,15 @@ train = [
     "vllm>=0.5",
     "datasets>=2.20",
     "wandb>=0.17",
+    # Pinned to a minor, not a major. The P1 spike (#19) chose TRL's
+    # `GRPOTrainer(rollout_func=...)`, and the masking guarantee rides on an
+    # internal: TRL folds our `env_mask` into `loss_mask = completion_mask *
+    # tool_mask`. That is behaviour cited by line number, not a documented API,
+    # so a minor bump can move it without a changelog entry - and PROJECT.md
+    # section 5 calls unmasked `<info>` tokens invisible in training curves.
+    # Widen this only in a PR where `tests/test_masking.py` passed against the
+    # new version first.
+    "trl>=1.13,<1.14",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -68,16 +100,26 @@ disallow_any_generics = true
 plugins = ["pydantic.mypy"]
 files = ["verisearch"]
 
+# Everything in the [retrieval] or [train] extra. None of it is installed in the
+# PR pipeline, so mypy cannot see stubs for any of it; each import site is
+# deferred and guarded. Adding a name here is not a relaxation of strict - it
+# says "this package is not installed", not "do not check this code".
 [[tool.mypy.overrides]]
-# Optional extras. None of these are installed by the PR pipeline, so mypy must
-# not require their stubs. One entry per line to keep merges from colliding.
+# Everything in an optional extra. None of it is installed in the PR pipeline, so
+# mypy cannot see stubs for any of it; every import site is deferred and guarded.
+# Adding a name here is not a relaxation of strict - it says "this package is not
+# installed", not "do not check this code".
 module = [
+    "datasets.*",
     "faiss.*",
-    "vllm.*",
+    "fastapi.*",
+    "matplotlib.*",
     "peft.*",
     "sentence_transformers.*",
-    "transformers.*",
     "torch.*",
+    "transformers.*",
+    "uvicorn.*",
+    "vllm.*",
 ]
 ignore_missing_imports = true
 
@@ -157,5 +199,21 @@ exclude_lines = [
     "pragma: no cover",
     "if TYPE_CHECKING:",
     "raise NotImplementedError",
-    "\\.\\.\\.",
+    # Protocol and stub bodies. Both forms: an ellipsis alone on its own line,
+    # and the one-liner `def f(self, x: int) -> Y: ...`.
+    #
+    # Both patterns are anchored, and that is the point. They replace a bare
+    # "\\.\\.\\." which, as a regex, matched *any* line containing three dots -
+    # including every `-> tuple[X, ...]` annotation, which is required typing
+    # syntax and appears throughout this codebase. coverage.py excludes the
+    # entire block when an excluded line opens one, so every function returning
+    # a tuple had its whole body dropped from measurement. Measured on one test
+    # run of the data branch: 248 statements counted where there were 370. The
+    # 80% floor was being enforced against roughly two thirds of the package,
+    # and the modules worst affected were the ones that return tuples
+    # everywhere - data/, faithfulness/, types.py.
+    #
+    # If you add a pattern here, check it against `-> tuple[X, ...]` first.
+    "^\\s*\\.\\.\\.$",
+    ":\\s*\\.\\.\\.$",
 ]
