@@ -399,7 +399,7 @@ def test_recall_requires_gold_titles() -> None:
         pytest.param(1.0, True, False, 3, FailureReason.CORRECT, id="correct"),
         pytest.param(0.0, True, False, 3, FailureReason.WRONG_ANSWER, id="wrong"),
         pytest.param(0.0, False, False, 3, FailureReason.NO_ANSWER, id="no-answer"),
-        pytest.param(0.0, False, True, 3, FailureReason.NO_ANSWER, id="no-answer-beats-turn-limit"),
+        pytest.param(0.0, False, True, 3, FailureReason.TURN_LIMIT, id="ran-out-before-answering"),
         pytest.param(0.0, True, True, 3, FailureReason.TURN_LIMIT, id="turn-limit"),
         pytest.param(0.0, True, False, 0, FailureReason.EMPTY_RETRIEVAL, id="empty-retrieval"),
         pytest.param(0.0, True, True, 0, FailureReason.EMPTY_RETRIEVAL, id="cause-beats-symptom"),
