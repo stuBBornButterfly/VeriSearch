@@ -195,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"source       {run_dir} ({len(results)} questions, {len(wins)} exactly right)")
     print(f"policy       {config.model.policy_repo}, LoRA r={config.lora.r}")
     print(f"epochs       {config.sft.epochs}, lr {config.sft.learning_rate:g}")
+    print(f"loss         {'fused (liger)' if config.train.liger_loss else 'standard'}")
     print(f"output       {args.out}")
     if args.plan:
         print("--plan given, stopping before training")
@@ -262,6 +263,10 @@ def _train(config: Config, run_dir: Path, out: Path) -> int:  # pragma: no cover
             run_name="sft-baseline-3",
             seed=config.seed,
             remove_unused_columns=False,
+            # The same memory fix as GRPO on 12 GB (`train.liger_loss`): Liger's
+            # fused cross-entropy never holds full-vocabulary logits for a
+            # 6,000-token example, which the standard loss does.
+            use_liger_kernel=config.train.liger_loss,
         ),
         train_dataset=rows,
         data_collator=collate,
