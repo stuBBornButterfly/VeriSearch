@@ -592,6 +592,14 @@ def policy_server_command(
     command = [vllm, "serve", config.model.policy_repo, "--port", str(port)]
     command += ["--max-model-len", str(CONTEXT_TOKENS), "--seed", str(config.seed)]
     command += ["--gpu-memory-utilization", f"{gpu_memory:g}"]
+    # vLLM's own neutral defaults, not the model's generation_config.json. By
+    # default `vllm serve` adopts the latter, which for Qwen2.5-Instruct means
+    # repetition_penalty 1.1, top_k 20, top_p 0.8 on every request that does not
+    # override them. Eval's requests set temperature and top_p only, so the
+    # penalty leaked in, and training (TRL's explicit SamplingParams) never had
+    # it: eval decoded differently from training. Found 2026-12-25 in vLLM's
+    # startup warning. The request alone now decides how the policy samples.
+    command += ["--generation-config", "vllm"]
     if adapters:
         command += ["--enable-lora", "--max-loras", str(len(adapters))]
         command += ["--max-lora-rank", str(config.lora.r), "--lora-modules"]
