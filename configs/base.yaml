@@ -35,6 +35,11 @@ retrieval:
   # against exact search was 0.79 (2Wiki) and 0.92 (HotpotQA) at the build
   # default of 64, and 0.98 and 0.99 at 1024, for about 2.4 ms a query.
   ef_search: 1024
+  # The corpus runs to 19,246 characters a passage (median 358, p99 1,848).
+  # Uncut, a few long ones filled an episode's context and the 1.5B overfit
+  # run ran out of memory on step 26 (2026-12-24). 1,500 cuts 1.9% of
+  # passages and keeps 12 of them (4 searches x 3) near 4,500 tokens.
+  max_passage_chars: 1500
 
 faithfulness:
   # Exact checkpoint not fixed yet - decide at P2, then pin here.

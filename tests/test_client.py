@@ -20,12 +20,14 @@ import numpy as np
 import pytest
 
 from verisearch.retrieval.client import (
+    CLIP_MARK,
     CachingRetriever,
     HttpRetriever,
     InMemoryDocStore,
     LocalRetriever,
     RetrievalError,
     StoredDoc,
+    clip_text,
     conformance_witnesses,
     load_doc_store,
     page_key,
@@ -738,3 +740,49 @@ def test_one_per_page_is_the_default() -> None:
     index, store = page_index_and_store()
     default = LocalRetriever(index, TableEmbedder(PAGE_SPEC, PAGE_QUERIES), store)
     assert [p.doc_id for p in default.search("ada", 2)] == ["a1", "b"]
+
+
+# ---------------------------------------------------------------------------
+# Passages cut to a length
+# ---------------------------------------------------------------------------
+
+
+def test_a_short_passage_is_left_whole() -> None:
+    assert clip_text("Ada wrote the notes.", 100) == "Ada wrote the notes."
+
+
+def test_a_long_passage_is_cut_at_a_word_and_marked() -> None:
+    text = "Ada Lovelace wrote the first published algorithm for the Analytical Engine."
+    clipped = clip_text(text, 40)
+    assert clipped.endswith(CLIP_MARK)
+    assert len(clipped) <= 40
+    assert text.startswith(clipped.removesuffix(CLIP_MARK))
+    assert clipped.removesuffix(CLIP_MARK).split()[-1] in text.split()
+
+
+def test_a_passage_with_no_space_is_cut_hard() -> None:
+    clipped = clip_text("x" * 50, 20)
+    assert clipped == "x" * (20 - len(CLIP_MARK)) + CLIP_MARK
+
+
+def test_the_retriever_serves_cut_passages() -> None:
+    long_docs = [
+        StoredDoc(doc_id=f"d{i}", title=f"Title {i}", text=" ".join(["word"] * 100))
+        for i in range(3)
+    ]
+    vectors = l2_normalize(np.eye(4, dtype=np.float32)[:3])
+    index = BruteForceIndex.build(vectors, [d.doc_id for d in long_docs], SPEC)
+    queries = {"q": [1.0, 0.0, 0.0, 0.0]}
+    retriever = LocalRetriever(
+        index, TableEmbedder(SPEC, queries), InMemoryDocStore.from_records(long_docs), max_chars=60
+    )
+    (passage, *_) = retriever.search("q", 1)
+    assert len(passage.text) <= 60
+    assert passage.text.endswith(CLIP_MARK)
+
+
+def test_a_cut_below_one_character_is_refused() -> None:
+    index = BruteForceIndex.build(l2_normalize(np.eye(4, dtype=np.float32)[:1]), ["d0"], SPEC)
+    docs = InMemoryDocStore.from_records([StoredDoc(doc_id="d0", title="T", text="t")])
+    with pytest.raises(RetrievalError, match="max_chars must be at least 1"):
+        LocalRetriever(index, TableEmbedder(SPEC, {}), docs, max_chars=0)

@@ -18,3 +18,7 @@ train:
   # cost is rl_method.md's consequence 3: vLLM drops its weights after every
   # generate() call and takes them back for the next, one weight sync per turn.
   vllm_sleep_mode: true
+  # Full-vocabulary log-probs for one long completion took 2 GB in the backward
+  # pass and ran the overfit run out of memory on step 26 (2026-12-24). The
+  # fused loss computes the same loss in chunks.
+  liger_loss: true

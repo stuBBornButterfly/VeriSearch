@@ -124,6 +124,10 @@ class RetrievalConfig(BaseModel):
     # the value the index was built with. efSearch is a search-time setting, so
     # changing it needs no rebuild; `cli retrieval-check` measures what it buys.
     ef_search: int | None = Field(default=None, ge=1)
+    # Passages longer than this are cut at a word and marked, where they are
+    # made, so the policy reads and the faithfulness scorer checks the same
+    # words. None keeps them whole.
+    max_passage_chars: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _check_dim_matches_embedder(self) -> Self:
@@ -240,6 +244,10 @@ class TrainConfig(BaseModel):
     # Offload vLLM's weights and cache while the trainer takes its step, so the
     # step gets the whole card. Costs a reload per generation round.
     vllm_sleep_mode: bool = False
+    # TRL's fused (Liger) GRPO loss: the same loss, the same `<info>` mask, the
+    # same vLLM importance ratio and KL, computed in chunks rather than over
+    # full-vocabulary log-probs for the whole completion. Needs `liger-kernel`.
+    liger_loss: bool = False
 
     @model_validator(mode="after")
     def _check_group_size(self) -> Self:

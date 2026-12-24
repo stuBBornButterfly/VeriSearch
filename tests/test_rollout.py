@@ -680,6 +680,7 @@ def test_plan_mode_reports_the_weights_dtype_and_vllms_memory(
     out = capsys.readouterr().out
     assert "dtype        bfloat16" in out
     assert "vllm memory  0.3 of the GPU, sleep off" in out
+    assert "loss         standard" in out
 
 
 def test_plan_mode_on_a_12_gb_card(capsys: pytest.CaptureFixture[str]) -> None:
@@ -689,7 +690,9 @@ def test_plan_mode_on_a_12_gb_card(capsys: pytest.CaptureFixture[str]) -> None:
         argv += ["--config", str(configs / name)]
     main(argv)
 
-    assert "vllm memory  0.55 of the GPU, sleep on" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "vllm memory  0.55 of the GPU, sleep on" in out
+    assert "loss         fused (liger)" in out
 
 
 @pytest.mark.parametrize(

@@ -67,6 +67,7 @@ class RunIdentity(BaseModel):
     sampling: Sampling
     retriever_fingerprint: str = Field(min_length=1)
     ef_search: int | None = None
+    max_passage_chars: int | None = None
     config_fingerprint: str = Field(min_length=1)
     nli_model: str | None = None
     workers: int = Field(ge=1)
@@ -75,7 +76,11 @@ class RunIdentity(BaseModel):
 
 
 def check_serving(
-    health: HealthResponse, context: EvalContext, *, ef_search: int | None = None
+    health: HealthResponse,
+    context: EvalContext,
+    *,
+    ef_search: int | None = None,
+    max_passage_chars: int | None = None,
 ) -> None:
     """Refuse a service that is not serving the index the context names.
 
@@ -84,8 +89,15 @@ def check_serving(
     embedder and corpus both. A mismatch is the "identical retriever" of
     section 8 failing, and nothing downstream would notice. `ef_search`, when
     the config sets one, must be the depth the service searches with: the same
-    index searched shallower is a different retriever too.
+    index searched shallower is a different retriever too. The passage cap is
+    compared the same way, since it changes what the policy reads.
     """
+    if health.max_passage_chars != max_passage_chars:
+        raise EvalError(
+            f"the retrieval service cuts passages at {health.max_passage_chars} characters, "
+            f"but this eval's config says {max_passage_chars}. Restart serve-retrieval with "
+            f"this config."
+        )
     if ef_search is not None and health.ef_search != ef_search:
         raise EvalError(
             f"the retrieval service searches with efSearch={health.ef_search}, but this "

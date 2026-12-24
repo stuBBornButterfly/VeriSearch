@@ -462,7 +462,8 @@ def test_the_12_gb_overlay_changes_only_where_vllm_memory_goes() -> None:
     )
     assert small.train.vllm_gpu_memory_utilization == 0.55
     assert small.train.vllm_sleep_mode is True
-    unchanged = {"vllm_gpu_memory_utilization", "vllm_sleep_mode"}
+    unchanged = {"vllm_gpu_memory_utilization", "vllm_sleep_mode", "liger_loss"}
+    assert small.train.liger_loss is True
     assert small.train.model_dump(exclude=unchanged) == dev.train.model_dump(exclude=unchanged)
     assert small.model_dump(exclude={"train"}) == dev.model_dump(exclude={"train"})
 
@@ -726,3 +727,10 @@ def test_ef_search_is_measured_not_defaulted() -> None:
     assert RetrievalConfig(**section).ef_search is None
     with pytest.raises(ValidationError):
         RetrievalConfig(**(section | {"ef_search": 0}))
+
+
+def test_passages_are_cut_at_the_configured_length() -> None:
+    assert load_config().retrieval.max_passage_chars == 1500
+    section = load_config().retrieval.model_dump()
+    section.pop("max_passage_chars")
+    assert RetrievalConfig(**section).max_passage_chars is None

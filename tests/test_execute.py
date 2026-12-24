@@ -261,3 +261,16 @@ def test_a_service_at_the_configured_depth_passes() -> None:
     health, meta = _health()
     deep = health.model_copy(update={"ef_search": 1024})
     check_serving(deep, context(examples(2), meta.retriever_fingerprint), ef_search=1024)
+
+
+def test_a_service_cutting_passages_differently_is_refused() -> None:
+    """The cap changes what the policy reads, so it is part of the retriever."""
+    health, meta = _health()
+    whole = health.model_copy(update={"ef_search": 1024})
+    with pytest.raises(EvalError, match="cuts passages at None characters"):
+        check_serving(
+            whole,
+            context(examples(2), meta.retriever_fingerprint),
+            ef_search=1024,
+            max_passage_chars=1500,
+        )

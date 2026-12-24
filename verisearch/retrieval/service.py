@@ -142,6 +142,8 @@ class HealthResponse(BaseModel):
     built_at: str
     # The HNSW search depth in force; None for an exact index.
     ef_search: int | None = None
+    # Where passages are cut; None when they are served whole.
+    max_passage_chars: int | None = None
 
     @property
     def retriever_fingerprint(self) -> str:
@@ -240,7 +242,13 @@ def handle_batch_search(
     )
 
 
-def handle_health(meta: IndexMeta, n_docs: int, *, ef_search: int | None = None) -> HealthResponse:
+def handle_health(
+    meta: IndexMeta,
+    n_docs: int,
+    *,
+    ef_search: int | None = None,
+    max_passage_chars: int | None = None,
+) -> HealthResponse:
     """Report what this service is serving, and how it searches."""
     return HealthResponse(
         ok=True,
@@ -254,6 +262,7 @@ def handle_health(meta: IndexMeta, n_docs: int, *, ef_search: int | None = None)
         n_docs=n_docs,
         built_at=meta.built_at,
         ef_search=ef_search,
+        max_passage_chars=max_passage_chars,
     )
 
 
@@ -263,6 +272,7 @@ def create_app(  # pragma: no cover - fastapi is in the [retrieval] extra
     n_docs: int,
     *,
     ef_search: int | None = None,
+    max_passage_chars: int | None = None,
 ) -> FastAPI:
     """Wire the handlers above into a FastAPI app.
 
@@ -282,7 +292,7 @@ def create_app(  # pragma: no cover - fastapi is in the [retrieval] extra
         ) from exc
 
     def health() -> HealthResponse:
-        return handle_health(meta, n_docs, ef_search=ef_search)
+        return handle_health(meta, n_docs, ef_search=ef_search, max_passage_chars=max_passage_chars)
 
     def search(request: SearchRequest) -> SearchResponse:
         try:
