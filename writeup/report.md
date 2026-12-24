@@ -195,12 +195,15 @@ Reading notes, written before the numbers so they cannot be chosen to suit them:
 | `turn_limit` <!--reason:turn_limit--> | `{{?}}` | `{{?}}` | `{{?}}` | `{{?}}` | `{{?}}` |
 | `empty_retrieval` <!--reason:empty_retrieval--> | `{{?}}` | `{{?}}` | `{{?}}` | `{{?}}` | `{{?}}` |
 
-**`turn_limit` will be near-empty, and that is a precedence artefact, not a
-finding.** `classify_failure` checks `empty_retrieval`, then `no_answer`, then
-`turn_limit`; a trajectory that ran out of turns also has no answer, so it is
-counted under `no_answer`. The buckets are causes, ordered — the turn limit is
-usually the symptom of one of the two above it. Do not report a near-zero
-`turn_limit` as evidence the budget was generous.
+**How the buckets are ordered.** `classify_failure` checks `empty_retrieval`,
+then `turn_limit`, then `no_answer`: the buckets are causes, ordered, and running
+out is the cause of not answering. `turn_limit` counts every episode that ran out
+of searches or turns before answering (decision A11, #43). With
+`search_budget: 4` and `max_turns: 6` the search budget always runs out first, so
+this is mostly `search_budget_exhausted`; each trajectory still records which.
+`no_answer` holds what is left: episodes that stopped on a parse error. Before
+#43 the order was the other way round and `turn_limit` was empty by
+construction.
 
 ### The headline comparison
 

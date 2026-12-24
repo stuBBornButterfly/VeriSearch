@@ -178,16 +178,17 @@ def test_every_failure_reason_has_a_row(report: str) -> None:
     )
 
 
-def test_the_turn_limit_precedence_artefact_is_documented(report: str) -> None:
+def test_the_failure_bucket_order_is_documented(report: str) -> None:
     """`classify_failure` orders its checks, and the report has to say so.
 
-    `no_answer` is checked before `turn_limit`, and a trajectory that ran out of
-    turns has no answer - so the `turn_limit` share is near-empty by
-    construction. Reported without that note it reads as "the budget was
-    generous", which is the opposite of what it means.
+    Since #43, running out of searches or turns before answering is
+    `turn_limit`, and `no_answer` is what is left. A reader of the table needs
+    both facts to read either share.
     """
-    assert "precedence artefact" in report
-    assert "classify_failure" in report
+    prose = " ".join(report.split())
+    assert "classify_failure" in prose
+    assert "ran out of searches or turns before answering" in prose
+    assert "decision A11" in prose
 
 
 # ---------------------------------------------------------------------------
