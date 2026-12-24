@@ -531,6 +531,39 @@ def _measure_retrieval(  # pragma: no cover - needs faiss, the embedder and the 
     return 0
 
 
+def train_sample(args: argparse.Namespace) -> int:
+    """The questions GRPO trains on, written as an eval set.
+
+    Baseline 4 (SFT-only) learns from baseline 3's successes on these, so the
+    two trained systems see the same questions. Drawn by GRPO's own
+    `load_question_set`, with the config's seed, so it is the same draw.
+    """
+    from verisearch.train.grpo import TrainError, load_question_set
+
+    try:
+        config = load_config(*args.config)
+        drawn = load_question_set(args.questions, per_file=args.per_file, seed=config.seed)
+        wanted = {question.question_id: i for i, question in enumerate(drawn)}
+        found = [
+            e for path in args.questions for e in load_jsonl(Path(path)) if e.question_id in wanted
+        ]
+        if len(found) != len(wanted):
+            raise DataError(f"found {len(found)} of the {len(wanted)} drawn questions in the files")
+        found.sort(key=lambda example: wanted[example.question_id])
+    except (*_EXPECTED, TrainError) as exc:
+        return _fail(str(exc))
+
+    print(f"questions   {len(found)} ({args.per_file} from each of {len(args.questions)} files)")
+    print(f"seed        {config.seed}")
+    print(f"output      {args.out}")
+    if args.plan:
+        print("\nplan only, nothing written.")
+        return 0
+    write_jsonl(found, Path(args.out))
+    print(f"\nwrote {args.out}")
+    return 0
+
+
 def eval_run(args: argparse.Namespace) -> int:
     """Run one system over an eval set: the step that writes `results.jsonl`.
 
@@ -1115,6 +1148,19 @@ def _add_retrieval_check(subparsers: argparse._SubParsersAction[argparse.Argumen
     parser.set_defaults(handler=retrieval_check)
 
 
+def _add_train_sample(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "train-sample", help="write the questions GRPO trains on as an eval set"
+    )
+    parser.add_argument("--questions", nargs="+", required=True, help="training JSONL files")
+    parser.add_argument("--per-file", type=int, required=True, help="questions drawn per file")
+    parser.add_argument("--out", required=True)
+    parser.add_argument(
+        "--config", nargs="+", default=[str(DEFAULT_CONFIG_PATH)], help="for the seed"
+    )
+    parser.set_defaults(handler=train_sample)
+
+
 def _add_eval_run(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "eval-run", help="run one system over an eval set and write its run directory"
@@ -1252,6 +1298,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_retrieval_check(subparsers)
     _add_eval_context(subparsers)
     _add_eval_run(subparsers)
+    _add_train_sample(subparsers)
     _add_eval_report(subparsers)
     _add_sweep_points(subparsers)
     _add_frontier(subparsers)

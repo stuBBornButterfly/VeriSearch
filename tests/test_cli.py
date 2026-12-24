@@ -1913,3 +1913,99 @@ def test_retrieval_check_hands_the_sample_to_the_measurement(
     monkeypatch.setattr(cli, "_measure_retrieval", fake_measure)
     assert main(retrieval_check_argv(tmp_path)) == 0
     assert seen == [3]
+
+
+# ---------------------------------------------------------------------------
+# train-sample - GRPO's training questions, as an eval set
+# ---------------------------------------------------------------------------
+
+
+def write_train_file(path: Path, prefix: str, n: int) -> Path:
+    write_jsonl(
+        [
+            QAExample(
+                question_id=f"{prefix}{i}",
+                question=f"Question {prefix}{i}?",
+                answers=("x",),
+                dataset="hotpotqa",
+                distribution=Distribution.IN_DISTRIBUTION,
+                split=Split.TRAIN,
+            )
+            for i in range(n)
+        ],
+        path,
+    )
+    return path
+
+
+def test_train_sample_is_the_draw_grpo_trains_on(tmp_path: Path) -> None:
+    from verisearch.data.datasets import load_jsonl
+    from verisearch.train.grpo import load_question_set
+
+    files = [
+        write_train_file(tmp_path / "h.jsonl", "h", 30),
+        write_train_file(tmp_path / "w.jsonl", "w", 30),
+    ]
+    out = tmp_path / "sample.jsonl"
+    argv = ["train-sample", "--questions", *map(str, files), "--per-file", "5", "--out", str(out)]
+    assert main(argv) == 0
+    drawn = load_question_set(files, per_file=5, seed=load_config().seed)
+    assert [e.question_id for e in load_jsonl(out)] == [q.question_id for q in drawn]
+
+
+def test_train_sample_plan_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    files = [write_train_file(tmp_path / "h.jsonl", "h", 10)]
+    out = tmp_path / "sample.jsonl"
+    argv = [
+        "--plan",
+        "train-sample",
+        "--questions",
+        str(files[0]),
+        "--per-file",
+        "4",
+        "--out",
+        str(out),
+    ]
+    assert main(argv) == 0
+    assert "questions   4 (4 from each of 1 files)" in capsys.readouterr().out
+    assert not out.exists()
+
+
+def test_train_sample_larger_than_a_file_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    files = [write_train_file(tmp_path / "h.jsonl", "h", 3)]
+    argv = [
+        "train-sample",
+        "--questions",
+        str(files[0]),
+        "--per-file",
+        "5",
+        "--out",
+        str(tmp_path / "s"),
+    ]
+    assert main(argv) == 2
+    assert "fewer than per_file=5" in capsys.readouterr().err
+
+
+def test_train_sample_refuses_files_sharing_question_ids(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two files naming the same id would make the drawn set ambiguous."""
+    files = [
+        write_train_file(tmp_path / "a.jsonl", "h", 5),
+        write_train_file(tmp_path / "b.jsonl", "h", 5),
+    ]
+    argv = [
+        "train-sample",
+        "--questions",
+        *map(str, files),
+        "--per-file",
+        "5",
+        "--out",
+        str(tmp_path / "s"),
+    ]
+    assert main(argv) == 2
+    assert "drawn questions in the files" in capsys.readouterr().err
