@@ -37,11 +37,13 @@ from verisearch.serve.server import (
     SERVE_PROTOCOL_VERSION,
     AnswerRequest,
     AnswerResponse,
+    EpisodeLoopRunner,
     ServeError,
     ServeHealth,
     Source,
     handle_answer,
     handle_health,
+    hardware_line,
     question_id_for,
 )
 from verisearch.types import Passage, Termination, Trajectory, Turn, TurnKind
@@ -440,3 +442,50 @@ def test_serve_health_requires_a_named_policy_and_hardware() -> None:
             hardware="",
             config_fingerprint="x",
         )
+
+
+# ---------------------------------------------------------------------------
+# The runner behind the server, and what /health says it runs on
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedPolicy:
+    def __init__(self, *turns: str) -> None:
+        self._turns = list(turns)
+        self.prompts: list[str] = []
+
+    def generate(self, prompt: str, *, stop: object, max_new_tokens: int) -> object:
+        from verisearch.env.episode import Generation
+
+        self.prompts.append(prompt)
+        return Generation(text=self._turns.pop(0))
+
+
+def test_the_server_runs_the_episode_loop_eval_runs() -> None:
+    from verisearch.config import load_config
+    from verisearch.env.episode import EpisodeConfig
+    from verisearch.testing import FakeRetriever
+
+    config = EpisodeConfig.from_config(load_config())
+    policy = _ScriptedPolicy("<search>Ada Lovelace</search>", "<answer>Ada Lovelace</answer>")
+    runner = EpisodeLoopRunner(policy, FakeRetriever(), config)  # type: ignore[arg-type]
+
+    response = handle_answer(runner, AnswerRequest(question="Who wrote the notes?"))
+
+    assert response.answer == "Ada Lovelace"
+    assert policy.prompts[0] == config.opening_prompt("Who wrote the notes?")
+    assert len(policy.prompts) == 2
+
+
+@pytest.mark.parametrize(
+    ("smi", "expected"),
+    [
+        ("NVIDIA GeForce RTX 3060, 12288 MiB\n", "NVIDIA GeForce RTX 3060 (12288 MiB)"),
+        ("A100, 81920 MiB\nA100, 81920 MiB\n", "A100 (81920 MiB), first of 2 GPUs"),
+        ("Some GPU\n", "Some GPU"),
+        ("", "no NVIDIA GPU found (nvidia-smi gave nothing)"),
+        (None, "no NVIDIA GPU found (nvidia-smi gave nothing)"),
+    ],
+)
+def test_the_hardware_line_comes_from_nvidia_smi(smi: str | None, expected: str) -> None:
+    assert hardware_line(smi) == expected

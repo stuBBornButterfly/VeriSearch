@@ -44,11 +44,15 @@ from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from verisearch.env.episode import Question, run_episode
 from verisearch.retrieval.client import RetrievalError
 from verisearch.types import Termination, Trajectory
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
+
+    from verisearch.env.episode import EpisodeConfig, Policy
+    from verisearch.types import Retriever
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
@@ -90,6 +94,44 @@ class PolicyRunner(Protocol):
     """
 
     def run(self, question_id: str, question: str) -> Trajectory: ...
+
+
+class EpisodeLoopRunner:
+    """The `PolicyRunner` the server runs: `env.episode.run_episode` itself.
+
+    Not a copy of the loop - the loop, over the same policy and retriever
+    clients `eval-run` drives (`eval.policy.VllmHttpPolicy` and
+    `retrieval.client.HttpRetriever`) with the same `EpisodeConfig`, so a
+    benchmarked request is an evaluated episode. Both clients open a connection
+    per request and hold nothing a call changes, which is what makes one
+    instance safe under the server's thread pool; `eval-run` already runs them
+    from 16 worker threads.
+    """
+
+    def __init__(self, policy: Policy, retriever: Retriever, config: EpisodeConfig) -> None:
+        self._policy = policy
+        self._retriever = retriever
+        self._config = config
+
+    def run(self, question_id: str, question: str) -> Trajectory:
+        asked = Question(question_id=question_id, question=question)
+        return run_episode(asked, self._policy, self._retriever, self._config)
+
+
+def hardware_line(nvidia_smi: str | None) -> str:
+    """What `/health` reports as the hardware, from `nvidia-smi`'s CSV output.
+
+    `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader` prints one
+    line per GPU, such as `NVIDIA GeForce RTX 3060, 12288 MiB`. The first is the
+    one vLLM uses unless told otherwise. No output means no NVIDIA GPU, which is
+    reported as such rather than left blank.
+    """
+    lines = [line.strip() for line in (nvidia_smi or "").splitlines() if line.strip()]
+    if not lines:
+        return "no NVIDIA GPU found (nvidia-smi gave nothing)"
+    name, _, memory = lines[0].partition(",")
+    gpu = f"{name.strip()} ({memory.strip()})" if memory.strip() else name.strip()
+    return gpu if len(lines) == 1 else f"{gpu}, first of {len(lines)} GPUs"
 
 
 class AnswerRequest(BaseModel):
@@ -248,11 +290,13 @@ def create_app(  # pragma: no cover - fastapi is in the [retrieval] extra
 ) -> FastAPI:
     """Wire the handlers above into a FastAPI app.
 
-    **Unverified.** `fastapi` is not installed in CI or on this machine, so
-    nothing in this function has run. It holds no decisions for that reason:
-    one route per handler, plus one exception translation. If a bug is ever
-    traced here, the fix is to move the logic into a handler, not to test the
-    route.
+    `fastapi` is not installed in CI, so no test runs this function. It was
+    run by hand on 2026-12-25 with fastapi 0.136 and `TestClient`, over
+    `EpisodeLoopRunner` and a scripted policy: `/health`, an answered question
+    with its query and sources, and a 422 for an empty one. It holds no
+    decisions for that reason: one route per handler, plus one exception
+    translation. If a bug is ever traced here, the fix is to move the logic
+    into a handler, not to test the route.
 
     The routes are sync `def` on purpose. FastAPI runs those in a thread pool,
     which is where the concurrency comes from; an `async def` route calling a

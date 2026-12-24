@@ -67,7 +67,13 @@ from verisearch.eval.baselines import (
     context_for,
     examples_fingerprint,
 )
-from verisearch.eval.execute import RunIdentity, check_serving, now, run_and_write
+from verisearch.eval.execute import (
+    RunIdentity,
+    check_serving,
+    now,
+    retrieval_mismatch,
+    run_and_write,
+)
 from verisearch.eval.frontier import (
     Frontier,
     diagnose,
@@ -375,11 +381,11 @@ def serve_retrieval(args: argparse.Namespace) -> int:
     return _serve(index_dir, corpus_path, spec, meta, host, port, ef_search, max_chars)
 
 
-def _host_and_port(url: str) -> tuple[str, int]:
+def _host_and_port(url: str, key: str = "retrieval.service_url") -> tuple[str, int]:
     """`http://host:port` from the config, or a ConfigError naming the value."""
     parts = urlsplit(url)
     if parts.scheme != "http" or not parts.hostname or parts.port is None:
-        raise ConfigError(f"retrieval.service_url must look like http://host:port, got {url!r}")
+        raise ConfigError(f"{key} must look like http://host:port, got {url!r}")
     return parts.hostname, parts.port
 
 
@@ -667,6 +673,95 @@ def serve_policy(args: argparse.Namespace) -> int:
 
 def _exec(command: Sequence[str], env: Mapping[str, str]) -> NoReturn:  # pragma: no cover
     os.execve(command[0], list(command), dict(env))
+
+
+def serve_api(args: argparse.Namespace) -> int:
+    """The policy server, `serve/server.py`, at `serve.url`: what serve-bench measures.
+
+    One request is one episode of the loop eval runs, against `vllm serve` (as
+    `serve-policy` starts it) and the retrieval service. A trained adapter is
+    checked the way eval-run checks one - its base model, search budget and
+    prompt format must be this config's - before anything listens, so the
+    benchmark cannot time a policy fed input it never trained on.
+    """
+    try:
+        config = load_config(*args.config)
+        host, port = _host_and_port(config.serve.url, "serve.url")
+        if (args.model is None) != (args.checkpoint is None):
+            raise EvalError(
+                "--model and --checkpoint go together: the adapter's served name, and the "
+                "training output directory its config is checked against"
+            )
+        if args.checkpoint is not None:
+            _checkpoint_lambda(BaselineKind.TRAINED, args.checkpoint, config)
+        episode = EpisodeConfig.from_config(config)
+    except _EXPECTED as exc:
+        return _fail(str(exc))
+    model = args.model if args.model is not None else config.model.policy_repo
+    print(f"policy      {model} at {args.policy_url}")
+    print(f"adapter     {args.checkpoint if args.checkpoint is not None else '- (base model)'}")
+    print(f"retrieval   {config.retrieval.service_url}")
+    print(f"episode     budget {episode.search_budget}, top_k {episode.top_k}, ", end="")
+    print(f"{episode.prompt_format.value} prompts")
+    print(f"serving     http://{host}:{port} (serve.url)")
+    if args.plan:
+        print("\nplan only, nothing started. Drop --plan to serve.")
+        return 0
+    return _serve_api(args, config, episode, model, host, port)  # pragma: no cover
+
+
+def _serve_api(  # pragma: no cover - needs fastapi, vllm serve and the retrieval service
+    args: argparse.Namespace,
+    config: Config,
+    episode: EpisodeConfig,
+    model: str,
+    host: str,
+    port: int,
+) -> int:
+    """Build the runner and the health report, then block serving. Wiring only."""
+    import subprocess
+
+    import uvicorn
+
+    from verisearch.retrieval.client import HttpRetriever
+    from verisearch.serve.server import (
+        EpisodeLoopRunner,
+        create_app,
+        handle_health,
+        hardware_line,
+    )
+
+    try:
+        retriever = HttpRetriever(config.retrieval.service_url)
+        mismatch = retrieval_mismatch(
+            retriever.health(),
+            ef_search=config.retrieval.ef_search,
+            max_passage_chars=config.retrieval.max_passage_chars,
+        )
+        if mismatch is not None:
+            raise EvalError(f"{mismatch}. Restart serve-retrieval with this config.")
+        policy = VllmHttpPolicy(args.policy_url, model, sampling=Sampling())
+    except (*_EXPECTED, PolicyError) as exc:
+        return _fail(str(exc))
+    try:
+        smi = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+    except OSError:
+        smi = None
+    health = handle_health(
+        policy=config.model.policy_repo,
+        adapter=args.checkpoint,
+        hardware=hardware_line(smi),
+        config_fingerprint=config.fingerprint,
+    )
+    print(f"hardware    {health.hardware}", flush=True)
+    app = create_app(EpisodeLoopRunner(policy, retriever, episode), health)
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+    return 0
 
 
 def eval_run(args: argparse.Namespace) -> int:
@@ -1292,6 +1387,19 @@ def _add_serve_policy(subparsers: argparse._SubParsersAction[argparse.ArgumentPa
     parser.set_defaults(handler=serve_policy)
 
 
+def _add_serve_api(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "serve-api", help="serve whole episodes at serve.url: what serve-bench measures"
+    )
+    parser.add_argument("--policy-url", default=DEFAULT_POLICY_URL, help="vllm serve's address")
+    parser.add_argument("--model", default=None, help="an adapter's served name; default base")
+    parser.add_argument("--checkpoint", default=None, help="that adapter's training output dir")
+    parser.add_argument(
+        "--config", nargs="+", default=[str(DEFAULT_CONFIG_PATH)], help="config YAML files"
+    )
+    parser.set_defaults(handler=serve_api)
+
+
 def _add_eval_run(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "eval-run", help="run one system over an eval set and write its run directory"
@@ -1431,6 +1539,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_eval_run(subparsers)
     _add_train_sample(subparsers)
     _add_serve_policy(subparsers)
+    _add_serve_api(subparsers)
     _add_eval_report(subparsers)
     _add_sweep_points(subparsers)
     _add_frontier(subparsers)

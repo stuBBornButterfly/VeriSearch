@@ -8,14 +8,15 @@
 # launching, health-checking and tearing down a GPU server from bash is exactly
 # the kind of decision section 3's standards cannot reach:
 #
-#   1. retrieval    the retrieval service (retrieval/service.py), on :8000
-#   2. vLLM         serving the policy, on a third port because retrieval holds
-#                   vLLM's default 8000. For example (unverified flags - check
-#                   them against the installed vLLM):
-#                     vllm serve Qwen/Qwen2.5-1.5B-Instruct --port 8001 \
-#                       --enable-lora --lora-modules verisearch=<checkpoint>
-#   3. the policy   serve/server.py, wired to the episode loop, on :8100
-#      server
+#   1. retrieval    the retrieval service, on :8000
+#                     python -m verisearch.cli serve-retrieval --index ... --corpus ...
+#   2. vLLM         the base model and every trained adapter, on :8001
+#                     python -m verisearch.cli serve-policy
+#   3. the policy   serve/server.py over the episode loop, on :8100 (serve.url);
+#      server       --model and --checkpoint pick the adapter, base otherwise
+#                     python -m verisearch.cli serve-api \
+#                       --model lambda_frontier-lam0.05 \
+#                       --checkpoint checkpoints/lambda_frontier-lam0.05
 #
 # What is being measured - policy, adapter, hardware - is read from the policy
 # server's /health, not from flags here, so the line under the table cannot

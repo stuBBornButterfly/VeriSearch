@@ -92,17 +92,9 @@ def check_serving(
     index searched shallower is a different retriever too. The passage cap is
     compared the same way, since it changes what the policy reads.
     """
-    if health.max_passage_chars != max_passage_chars:
-        raise EvalError(
-            f"the retrieval service cuts passages at {health.max_passage_chars} characters, "
-            f"but this eval's config says {max_passage_chars}. Restart serve-retrieval with "
-            f"this config."
-        )
-    if ef_search is not None and health.ef_search != ef_search:
-        raise EvalError(
-            f"the retrieval service searches with efSearch={health.ef_search}, but this "
-            f"eval's config says {ef_search}. Restart serve-retrieval with this config."
-        )
+    mismatch = retrieval_mismatch(health, ef_search=ef_search, max_passage_chars=max_passage_chars)
+    if mismatch is not None:
+        raise EvalError(f"{mismatch}. Restart serve-retrieval with this config.")
     if health.retriever_fingerprint != context.retriever_fingerprint:
         raise EvalError(
             f"the retrieval service is serving {health.retriever_fingerprint} "
@@ -110,6 +102,24 @@ def check_serving(
             f"was built for {context.retriever_fingerprint}. Serve that index, or rebuild "
             f"the context with eval-context."
         )
+
+
+def retrieval_mismatch(
+    health: HealthResponse, *, ef_search: int | None, max_passage_chars: int | None
+) -> str | None:
+    """Why the live retrieval service is not the one this config describes, or None.
+
+    The two settings that change what the policy reads without changing the
+    index's fingerprint: the search depth and the passage cap.
+    """
+    if health.max_passage_chars != max_passage_chars:
+        return (
+            f"the retrieval service cuts passages at {health.max_passage_chars} characters, "
+            f"this config at {max_passage_chars}"
+        )
+    if ef_search is not None and health.ef_search != ef_search:
+        return f"the retrieval service searches with efSearch={health.ef_search}, this config {ef_search}"
+    return None
 
 
 def now() -> str:
