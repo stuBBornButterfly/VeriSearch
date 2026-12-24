@@ -84,6 +84,14 @@ train:
   vllm_gpu_memory_utilization: 0.3
   vllm_sleep_mode: false
 
+# Baseline 4 (PROJECT.md section 8): LoRA above, trained on baseline 3's
+# successful trajectories on the same training questions GRPO uses.
+sft:
+  epochs: 2
+  learning_rate: 1.0e-4
+  examples_per_step: 8
+  max_length: 6144
+
 eval:
   bootstrap_resamples: 1000
   confidence_level: 0.95

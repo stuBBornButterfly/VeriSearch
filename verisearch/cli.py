@@ -28,7 +28,7 @@ import argparse
 import io
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 from urllib.parse import urlsplit
 
 from verisearch.config import (
@@ -536,6 +536,113 @@ def _measure_retrieval(  # pragma: no cover - needs faiss, the embedder and the 
     print(report.table())
     print(f"\nwrote {out} and {out.with_suffix('.md')}")
     return 0
+
+
+def train_sample(args: argparse.Namespace) -> int:
+    """The questions GRPO trains on, written as an eval set.
+
+    Baseline 4 (SFT-only) learns from baseline 3's successes on these, so the
+    two trained systems see the same questions. Drawn by GRPO's own
+    `load_question_set`, with the config's seed, so it is the same draw.
+    """
+    from verisearch.train.grpo import TrainError, load_question_set
+
+    try:
+        config = load_config(*args.config)
+        drawn = load_question_set(args.questions, per_file=args.per_file, seed=config.seed)
+        wanted = {question.question_id: i for i, question in enumerate(drawn)}
+        found = [
+            e for path in args.questions for e in load_jsonl(Path(path)) if e.question_id in wanted
+        ]
+        if len(found) != len(wanted):
+            raise DataError(f"found {len(found)} of the {len(wanted)} drawn questions in the files")
+        found.sort(key=lambda example: wanted[example.question_id])
+    except (*_EXPECTED, TrainError) as exc:
+        return _fail(str(exc))
+
+    print(f"questions   {len(found)} ({args.per_file} from each of {len(args.questions)} files)")
+    print(f"seed        {config.seed}")
+    print(f"output      {args.out}")
+    if args.plan:
+        print("\nplan only, nothing written.")
+        return 0
+    write_jsonl(found, Path(args.out))
+    print(f"\nwrote {args.out}")
+    return 0
+
+
+def policy_server_command(
+    config: Config,
+    adapters: Sequence[tuple[str, Path]],
+    *,
+    vllm: str,
+    port: int,
+    gpu_memory: float,
+) -> list[str]:
+    """The `vllm serve` command eval-run and the serving benchmark talk to.
+
+    The base model is served under its repo name, which is `eval-run`'s default
+    `--model`, and each adapter under its run name, which is what `04_sweep.sh`
+    passes as `--model`. The context length is training's, so an episode that
+    fit in training fits here.
+    """
+    from verisearch.train.grpo import CONTEXT_TOKENS
+
+    command = [vllm, "serve", config.model.policy_repo, "--port", str(port)]
+    command += ["--max-model-len", str(CONTEXT_TOKENS), "--seed", str(config.seed)]
+    command += ["--gpu-memory-utilization", f"{gpu_memory:g}"]
+    if adapters:
+        command += ["--enable-lora", "--max-loras", str(len(adapters))]
+        command += ["--max-lora-rank", str(config.lora.r), "--lora-modules"]
+        command += [f"{name}={path}" for name, path in adapters]
+    return command
+
+
+def trained_adapters(checkpoints: Path) -> list[tuple[str, Path]]:
+    """Every finished training run under `checkpoints`, by directory name.
+
+    Finished means its adapter was written; a run that died has only its
+    resolved config, and is left out rather than served half-made.
+    """
+    from verisearch.train.grpo import ADAPTER_DIRNAME
+
+    if not checkpoints.is_dir():
+        return []
+    found = []
+    for run in sorted(checkpoints.iterdir()):
+        adapter = run / ADAPTER_DIRNAME
+        if (adapter / "adapter_config.json").is_file():
+            found.append((run.name, adapter))
+    return found
+
+
+def serve_policy(args: argparse.Namespace) -> int:
+    """Serve the base model and every trained adapter: what eval-run calls."""
+    try:
+        config = load_config(*args.config)
+        if not 0.0 < args.gpu_memory <= 0.95:
+            raise ConfigError(f"--gpu-memory must be in (0, 0.95], got {args.gpu_memory}")
+    except _EXPECTED as exc:
+        return _fail(str(exc))
+    adapters = trained_adapters(Path(args.checkpoints))
+    vllm = str(Path(sys.executable).with_name("vllm"))
+    command = policy_server_command(
+        config, adapters, vllm=vllm, port=args.port, gpu_memory=args.gpu_memory
+    )
+    print(f"base        {config.model.policy_repo}")
+    for name, path in adapters:
+        print(f"adapter     {name} = {path}")
+    print(f"command     {' '.join(command)}")
+    if args.plan:
+        print("\nplan only, nothing started. Drop --plan to serve.")
+        return 0
+    return _exec(command)  # pragma: no cover - replaces this process with vllm
+
+
+def _exec(command: Sequence[str]) -> NoReturn:  # pragma: no cover - never returns
+    import os
+
+    os.execv(command[0], list(command))
 
 
 def eval_run(args: argparse.Namespace) -> int:
@@ -1128,6 +1235,32 @@ def _add_retrieval_check(subparsers: argparse._SubParsersAction[argparse.Argumen
     parser.set_defaults(handler=retrieval_check)
 
 
+def _add_train_sample(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "train-sample", help="write the questions GRPO trains on as an eval set"
+    )
+    parser.add_argument("--questions", nargs="+", required=True, help="training JSONL files")
+    parser.add_argument("--per-file", type=int, required=True, help="questions drawn per file")
+    parser.add_argument("--out", required=True)
+    parser.add_argument(
+        "--config", nargs="+", default=[str(DEFAULT_CONFIG_PATH)], help="for the seed"
+    )
+    parser.set_defaults(handler=train_sample)
+
+
+def _add_serve_policy(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "serve-policy", help="vllm serve the base model and every trained adapter"
+    )
+    parser.add_argument("--checkpoints", default="checkpoints", help="training output dirs")
+    parser.add_argument("--port", type=int, default=8001, help="eval-run's --policy-url port")
+    parser.add_argument("--gpu-memory", type=float, default=0.6, help="vLLM's share of the GPU")
+    parser.add_argument(
+        "--config", nargs="+", default=[str(DEFAULT_CONFIG_PATH)], help="config YAML files"
+    )
+    parser.set_defaults(handler=serve_policy)
+
+
 def _add_eval_run(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "eval-run", help="run one system over an eval set and write its run directory"
@@ -1265,6 +1398,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_retrieval_check(subparsers)
     _add_eval_context(subparsers)
     _add_eval_run(subparsers)
+    _add_train_sample(subparsers)
+    _add_serve_policy(subparsers)
     _add_eval_report(subparsers)
     _add_sweep_points(subparsers)
     _add_frontier(subparsers)

@@ -1915,3 +1915,161 @@ def test_retrieval_check_hands_the_sample_to_the_measurement(
     monkeypatch.setattr(cli, "_measure_retrieval", fake_measure)
     assert main(retrieval_check_argv(tmp_path)) == 0
     assert seen == [3]
+
+
+# ---------------------------------------------------------------------------
+# train-sample - GRPO's training questions, as an eval set
+# ---------------------------------------------------------------------------
+
+
+def write_train_file(path: Path, prefix: str, n: int) -> Path:
+    write_jsonl(
+        [
+            QAExample(
+                question_id=f"{prefix}{i}",
+                question=f"Question {prefix}{i}?",
+                answers=("x",),
+                dataset="hotpotqa",
+                distribution=Distribution.IN_DISTRIBUTION,
+                split=Split.TRAIN,
+            )
+            for i in range(n)
+        ],
+        path,
+    )
+    return path
+
+
+def test_train_sample_is_the_draw_grpo_trains_on(tmp_path: Path) -> None:
+    from verisearch.data.datasets import load_jsonl
+    from verisearch.train.grpo import load_question_set
+
+    files = [
+        write_train_file(tmp_path / "h.jsonl", "h", 30),
+        write_train_file(tmp_path / "w.jsonl", "w", 30),
+    ]
+    out = tmp_path / "sample.jsonl"
+    argv = ["train-sample", "--questions", *map(str, files), "--per-file", "5", "--out", str(out)]
+    assert main(argv) == 0
+    drawn = load_question_set(files, per_file=5, seed=load_config().seed)
+    assert [e.question_id for e in load_jsonl(out)] == [q.question_id for q in drawn]
+
+
+def test_train_sample_plan_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    files = [write_train_file(tmp_path / "h.jsonl", "h", 10)]
+    out = tmp_path / "sample.jsonl"
+    argv = [
+        "--plan",
+        "train-sample",
+        "--questions",
+        str(files[0]),
+        "--per-file",
+        "4",
+        "--out",
+        str(out),
+    ]
+    assert main(argv) == 0
+    assert "questions   4 (4 from each of 1 files)" in capsys.readouterr().out
+    assert not out.exists()
+
+
+def test_train_sample_larger_than_a_file_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    files = [write_train_file(tmp_path / "h.jsonl", "h", 3)]
+    argv = [
+        "train-sample",
+        "--questions",
+        str(files[0]),
+        "--per-file",
+        "5",
+        "--out",
+        str(tmp_path / "s"),
+    ]
+    assert main(argv) == 2
+    assert "fewer than per_file=5" in capsys.readouterr().err
+
+
+def test_train_sample_refuses_files_sharing_question_ids(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two files naming the same id would make the drawn set ambiguous."""
+    files = [
+        write_train_file(tmp_path / "a.jsonl", "h", 5),
+        write_train_file(tmp_path / "b.jsonl", "h", 5),
+    ]
+    argv = [
+        "train-sample",
+        "--questions",
+        *map(str, files),
+        "--per-file",
+        "5",
+        "--out",
+        str(tmp_path / "s"),
+    ]
+    assert main(argv) == 2
+    assert "drawn questions in the files" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# serve-policy - one vLLM for the base model and every adapter
+# ---------------------------------------------------------------------------
+
+
+def make_run(checkpoints: Path, name: str, *, finished: bool = True) -> Path:
+    run = checkpoints / name
+    (run / "adapter").mkdir(parents=True)
+    if finished:
+        (run / "adapter" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    return run
+
+
+def test_every_finished_run_is_served_under_its_run_name(tmp_path: Path) -> None:
+    from verisearch.cli import trained_adapters
+
+    make_run(tmp_path, "lambda_frontier-lam0.05")
+    make_run(tmp_path, "sft")
+    make_run(tmp_path, "died-halfway", finished=False)
+    (tmp_path / "logs").mkdir()
+    assert trained_adapters(tmp_path) == [
+        ("lambda_frontier-lam0.05", tmp_path / "lambda_frontier-lam0.05" / "adapter"),
+        ("sft", tmp_path / "sft" / "adapter"),
+    ]
+    assert trained_adapters(tmp_path / "absent") == []
+
+
+def test_the_server_command_names_what_eval_run_asks_for(tmp_path: Path) -> None:
+    from verisearch.cli import policy_server_command
+    from verisearch.train.grpo import CONTEXT_TOKENS
+
+    config = load_config()
+    adapter = tmp_path / "lambda_frontier-lam0.05" / "adapter"
+    command = policy_server_command(
+        config, [("lambda_frontier-lam0.05", adapter)], vllm="vllm", port=8001, gpu_memory=0.6
+    )
+    assert command[:3] == ["vllm", "serve", config.model.policy_repo]
+    assert command[command.index("--port") + 1] == "8001"
+    assert command[command.index("--max-model-len") + 1] == str(CONTEXT_TOKENS)
+    assert command[command.index("--max-lora-rank") + 1] == str(config.lora.r)
+    assert f"lambda_frontier-lam0.05={adapter}" in command
+
+
+def test_with_no_adapters_only_the_base_model_is_served() -> None:
+    from verisearch.cli import policy_server_command
+
+    command = policy_server_command(load_config(), [], vllm="vllm", port=8001, gpu_memory=0.6)
+    assert "--enable-lora" not in command
+
+
+def test_serve_policy_plans_and_refuses_a_bad_memory_share(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_run(tmp_path, "sft")
+    assert main(["--plan", "serve-policy", "--checkpoints", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "adapter     sft = " in out
+    assert "nothing started" in out
+    assert main(["--plan", "serve-policy", "--gpu-memory", "1.2"]) == 2
+    assert "--gpu-memory must be in" in capsys.readouterr().err

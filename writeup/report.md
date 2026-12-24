@@ -25,13 +25,26 @@ Not by hand. Each table has a command above it that prints exactly those rows,
 and the rule is paste, never retype. The commands:
 
 ```bash
-# Once per experiment. Pins the eval set and the retriever every run shares.
-CONTEXT_ONLY=1 scripts/03_eval.sh
+# The two servers every run talks to: the index, and the policy with every
+# trained adapter under its run name.
+python -m verisearch.cli serve-retrieval --index data/index/corpus --corpus data/processed/corpus.jsonl
+python -m verisearch.cli serve-policy
 
-# Once per system in the baseline table.
-RUN_NAME=prompted KIND=prompted_iterative RESULTS=results/raw/prompted.jsonl scripts/03_eval.sh
+# Once per eval set. Pins the examples and the retriever every run shares.
+python -m verisearch.cli eval-context --index data/index/corpus \
+    --examples data/processed/hotpotqa_test.jsonl --dataset hotpotqa --split test \
+    --out results/raw/hotpotqa_test/context.json
 
-# The frontier table and figure, from the sweep manifest.
+# Once per system in the baseline table. Writes results, report, trajectories
+# and run.json into --out-dir.
+python -m verisearch.cli eval-run --kind prompted_iterative \
+    --examples data/processed/hotpotqa_test.jsonl \
+    --context results/raw/hotpotqa_test/context.json \
+    --run-name prompted_iterative --out-dir results/raw/hotpotqa_test/prompted_iterative
+
+# The sweep: train every lambda, evaluate every lambda, then the frontier.
+PHASE=train scripts/04_sweep.sh
+PHASE=eval EXAMPLES=... CONTEXT=... scripts/04_sweep.sh
 FIGURE=results/figures/frontier.png scripts/04_sweep.sh
 
 # Serving, at concurrency 1/8/32.
@@ -195,12 +208,15 @@ Reading notes, written before the numbers so they cannot be chosen to suit them:
 | `turn_limit` <!--reason:turn_limit--> | `{{?}}` | `{{?}}` | `{{?}}` | `{{?}}` | `{{?}}` |
 | `empty_retrieval` <!--reason:empty_retrieval--> | `{{?}}` | `{{?}}` | `{{?}}` | `{{?}}` | `{{?}}` |
 
-**`turn_limit` will be near-empty, and that is a precedence artefact, not a
-finding.** `classify_failure` checks `empty_retrieval`, then `no_answer`, then
-`turn_limit`; a trajectory that ran out of turns also has no answer, so it is
-counted under `no_answer`. The buckets are causes, ordered — the turn limit is
-usually the symptom of one of the two above it. Do not report a near-zero
-`turn_limit` as evidence the budget was generous.
+**How the buckets are ordered.** `classify_failure` checks `empty_retrieval`,
+then `turn_limit`, then `no_answer`: the buckets are causes, ordered, and running
+out is the cause of not answering. `turn_limit` counts every episode that ran out
+of searches or turns before answering (decision A11, #43). With
+`search_budget: 4` and `max_turns: 6` the search budget always runs out first, so
+this is mostly `search_budget_exhausted`; each trajectory still records which.
+`no_answer` holds what is left: episodes that stopped on a parse error. Before
+#43 the order was the other way round and `turn_limit` was empty by
+construction.
 
 ### The headline comparison
 

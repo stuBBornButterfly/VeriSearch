@@ -263,6 +263,21 @@ class TrainConfig(BaseModel):
         return self
 
 
+class SftConfig(BaseModel):
+    """Baseline 4, SFT-only: PROJECT.md section 8. `train/sft.py`."""
+
+    model_config = _SECTION
+
+    epochs: int = Field(default=2, ge=1)
+    learning_rate: float = Field(default=1e-4, gt=0.0)
+    # Examples per optimizer step, as gradient accumulation over one at a time:
+    # the same one-sequence-per-pass memory shape as GRPO on 12 GB.
+    examples_per_step: int = Field(default=8, ge=1)
+    # Longer examples are skipped and counted, never cut: a cut trajectory
+    # teaches a policy to stop mid-episode.
+    max_length: int = Field(default=6144, ge=64)
+
+
 class EvalConfig(BaseModel):
     """Bootstrap confidence intervals. PROJECT.md section 9."""
 
@@ -383,6 +398,7 @@ class Config(BaseSettings):
     env: EnvConfig
     reward: RewardConfig
     train: TrainConfig
+    sft: SftConfig = Field(default_factory=SftConfig)
     eval: EvalConfig
     serve: ServeConfig
     logging: LoggingConfig
