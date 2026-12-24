@@ -310,9 +310,9 @@ def _import_faiss() -> faiss:
 class FaissHnswIndex:  # pragma: no cover - requires the retrieval extra
     """FAISS HNSW with inner-product metric.
 
-    **Unverified.** Neither CI nor this machine has faiss installed, so nothing
-    below has run. The structure mirrors `BruteForceIndex` so that the first
-    thing done after installing the extra is a recall comparison against it.
+    CI has no faiss, so this class never runs there. It has run for real: the
+    first full index (914,534 passages, 2026-12-24) was built and served with
+    it, and `cli retrieval-check` measures it against `BruteForceIndex`.
     """
 
     def __init__(self, raw: faiss.Index, doc_ids: Sequence[str], meta: IndexMeta):
@@ -323,6 +323,26 @@ class FaissHnswIndex:  # pragma: no cover - requires the retrieval extra
     @property
     def meta(self) -> IndexMeta:
         return self._meta
+
+    @property
+    def doc_ids(self) -> tuple[str, ...]:
+        return self._doc_ids
+
+    @property
+    def ef_search(self) -> int:
+        """The search depth in force now."""
+        return int(self._raw.hnsw.efSearch)
+
+    def set_ef_search(self, ef_search: int) -> None:
+        """Change the recall/time trade-off of later searches. For measuring it."""
+        self._raw.hnsw.efSearch = ef_search
+
+    def vectors(self) -> NDArray[np.float32]:
+        """Every stored vector, in doc-id order: the exact-search oracle's input.
+
+        HNSWFlat keeps the full vectors, so nothing is re-embedded.
+        """
+        return np.asarray(self._raw.reconstruct_n(0, self._raw.ntotal), dtype=np.float32)
 
     @classmethod
     def build(

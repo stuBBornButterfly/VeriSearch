@@ -247,3 +247,17 @@ def test_a_service_serving_another_index_is_refused() -> None:
     health, _ = _health()
     with pytest.raises(EvalError, match="was built for embedder-corpus"):
         check_serving(health, context(examples(2)))
+
+
+def test_a_service_searching_at_another_depth_is_refused() -> None:
+    """The same index searched shallower is a different retriever."""
+    health, meta = _health()
+    shallow = health.model_copy(update={"ef_search": 64})
+    with pytest.raises(EvalError, match="efSearch=64, but this eval's config says 1024"):
+        check_serving(shallow, context(examples(2), meta.retriever_fingerprint), ef_search=1024)
+
+
+def test_a_service_at_the_configured_depth_passes() -> None:
+    health, meta = _health()
+    deep = health.model_copy(update={"ef_search": 1024})
+    check_serving(deep, context(examples(2), meta.retriever_fingerprint), ef_search=1024)

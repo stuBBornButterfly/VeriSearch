@@ -120,6 +120,10 @@ class RetrievalConfig(BaseModel):
     index_type: IndexType = IndexType.HNSW
     top_k: int = Field(ge=1)
     service_url: str
+    # HNSW search depth the service applies after loading the index. None keeps
+    # the value the index was built with. efSearch is a search-time setting, so
+    # changing it needs no rebuild; `cli retrieval-check` measures what it buys.
+    ef_search: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _check_dim_matches_embedder(self) -> Self:

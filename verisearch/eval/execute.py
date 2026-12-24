@@ -66,6 +66,7 @@ class RunIdentity(BaseModel):
     trained_lambda: float | None = None
     sampling: Sampling
     retriever_fingerprint: str = Field(min_length=1)
+    ef_search: int | None = None
     config_fingerprint: str = Field(min_length=1)
     nli_model: str | None = None
     workers: int = Field(ge=1)
@@ -73,14 +74,23 @@ class RunIdentity(BaseModel):
     finished_at: str | None = None
 
 
-def check_serving(health: HealthResponse, context: EvalContext) -> None:
+def check_serving(
+    health: HealthResponse, context: EvalContext, *, ef_search: int | None = None
+) -> None:
     """Refuse a service that is not serving the index the context names.
 
     The context's retriever fingerprint came from the index's own meta.json at
     `eval-context` time; this compares it with what the live service reports,
     embedder and corpus both. A mismatch is the "identical retriever" of
-    section 8 failing, and nothing downstream would notice.
+    section 8 failing, and nothing downstream would notice. `ef_search`, when
+    the config sets one, must be the depth the service searches with: the same
+    index searched shallower is a different retriever too.
     """
+    if ef_search is not None and health.ef_search != ef_search:
+        raise EvalError(
+            f"the retrieval service searches with efSearch={health.ef_search}, but this "
+            f"eval's config says {ef_search}. Restart serve-retrieval with this config."
+        )
     if health.retriever_fingerprint != context.retriever_fingerprint:
         raise EvalError(
             f"the retrieval service is serving {health.retriever_fingerprint} "

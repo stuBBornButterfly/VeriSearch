@@ -715,3 +715,14 @@ def test_a_smoke_overlay_with_small_counts_is_allowed() -> None:
     """Honest at runtime rather than refused here: p99 comes out n/a."""
     smoke = _serve(concurrency_levels=(1, 2), requests_per_level=20, warmup_requests=2)
     assert smoke.requests_per_level == 20
+
+
+def test_ef_search_is_measured_not_defaulted() -> None:
+    """base.yaml sets it from the C1 measurements; leaving it out keeps the
+    index's own value, and zero is refused."""
+    assert load_config().retrieval.ef_search == 1024
+    section = load_config().retrieval.model_dump()
+    section.pop("ef_search")
+    assert RetrievalConfig(**section).ef_search is None
+    with pytest.raises(ValidationError):
+        RetrievalConfig(**(section | {"ef_search": 0}))
