@@ -27,9 +27,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextvars import ContextVar
 from enum import StrEnum
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -38,6 +39,11 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pydantic.fields import FieldInfo
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "base.yaml"
@@ -239,6 +245,52 @@ class EvalConfig(BaseModel):
     confidence_level: float = Field(gt=0.0, lt=1.0)
 
 
+class ServeConfig(BaseModel):
+    """The policy server and its load benchmark. PROJECT.md section 9, serving row.
+
+    `concurrency_levels` is not validated against section 9's `1, 8, 32` here:
+    an overlay that runs a cheap two-level smoke benchmark is legitimate, and
+    `tests/test_config.py` holds `configs/base.yaml` itself to section 9. The
+    same goes for `requests_per_level` and the p99 floor - a small run reports
+    p99 as `n/a`, which is honest; the base config is what must allow a real one.
+    """
+
+    model_config = _SECTION
+
+    # The policy server (`serve/server.py`). Not vLLM, and not retrieval.
+    url: str
+    concurrency_levels: tuple[int, ...] = Field(min_length=1)
+    requests_per_level: int = Field(ge=1)
+    warmup_requests: int = Field(ge=0)
+    request_timeout_s: float = Field(gt=0.0)
+    throughput_batches: int = Field(ge=2)
+
+    @model_validator(mode="after")
+    def _check_levels(self) -> Self:
+        levels = self.concurrency_levels
+        if any(level < 1 for level in levels):
+            raise ValueError(f"concurrency levels must be >= 1, got {list(levels)}")
+        if list(levels) != sorted(set(levels)):
+            # Sorted because levels run in order and take consecutive slices of
+            # the question pool; a duplicate would be the same row measured twice
+            # under one label, with the second one on a warmer cache.
+            raise ValueError(f"concurrency levels must be strictly increasing, got {list(levels)}")
+        return self
+
+    @model_validator(mode="after")
+    def _check_warmup_covers_a_wave(self) -> Self:
+        # The first wave at the highest level is the coldest: every worker's
+        # first request lands at once on a server that has never batched that
+        # many. Warmup shorter than that wave leaves some of it in the sample.
+        widest = max(self.concurrency_levels)
+        if self.warmup_requests < widest:
+            raise ValueError(
+                f"warmup_requests={self.warmup_requests} is shorter than one wave at "
+                f"concurrency {widest}, so cold requests would be measured"
+            )
+        return self
+
+
 class LoggingConfig(BaseModel):
     """Weights & Biases. No credentials here - see the module docstring."""
 
@@ -246,6 +298,38 @@ class LoggingConfig(BaseModel):
 
     wandb_project: str
     wandb_entity: str | None = None
+
+
+# The merged YAML of the `load_config` call in progress, read by `_YamlLayer`.
+#
+# Not `Config(**merged)`: the mypy plugin types `__init__` field by field
+# (`init_typed = true`), no `**dict[str, object]` splat can satisfy that, and
+# success criterion 9 allows no `# type: ignore`. Not
+# `Config.model_validate(merged)` either: it skips pydantic-settings' sources,
+# which would silently drop every environment override. Sources are built in a
+# classmethod that takes no per-call arguments, so the YAML reaches its source
+# through this variable, set and reset around a single construction.
+_YAML_LAYER: ContextVar[Mapping[str, object] | None] = ContextVar(
+    "verisearch_yaml_layer", default=None
+)
+
+
+class _YamlLayer(PydanticBaseSettingsSource):
+    """The merged YAML files, as a settings source of their own."""
+
+    def get_field_value(
+        self,
+        field: FieldInfo,  # noqa: ARG002 - signature fixed by pydantic-settings
+        field_name: str,
+    ) -> tuple[object, str, bool]:
+        # Abstract on the base class, but only sources that keep the base
+        # `__call__` use it. This one returns the whole layer at once, as
+        # pydantic-settings' own `DefaultSettingsSource` does.
+        return None, field_name, False  # pragma: no cover - never called
+
+    def __call__(self) -> dict[str, object]:
+        layer = _YAML_LAYER.get()
+        return {} if layer is None else dict(layer)
 
 
 class Config(BaseSettings):
@@ -273,25 +357,36 @@ class Config(BaseSettings):
     reward: RewardConfig
     train: TrainConfig
     eval: EvalConfig
+    serve: ServeConfig
     logging: LoggingConfig
 
     @classmethod
     def settings_customise_sources(
         cls,
-        settings_cls: type[BaseSettings],  # noqa: ARG003 - signature fixed by pydantic-settings
+        settings_cls: type[BaseSettings],
         init_settings: PydanticBaseSettingsSource,
         env_settings: PydanticBaseSettingsSource,
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """Put the environment ahead of the YAML passed to `__init__`.
+        """Put the environment ahead of the YAML.
 
-        Pydantic's default order puts init kwargs first, which would make a
-        committed YAML file silently beat a machine-specific override. The YAML
-        is the shared experiment definition; the environment is the local
-        deviation from it, so the environment has to win.
+        Pydantic's default order puts init kwargs first. The YAML used to
+        arrive as init kwargs, and that order would have made a committed YAML
+        file silently beat a machine-specific override. The YAML is the shared
+        experiment definition; the environment is the local deviation from it,
+        so the environment has to win.
+
+        The YAML now has its own layer (`_YamlLayer`), directly below init
+        kwargs. `load_config` passes none, so for it the order is unchanged.
         """
-        return (env_settings, dotenv_settings, init_settings, file_secret_settings)
+        return (
+            env_settings,
+            dotenv_settings,
+            init_settings,
+            _YamlLayer(settings_cls),
+            file_secret_settings,
+        )
 
     @property
     def fingerprint(self) -> str:
@@ -375,18 +470,18 @@ def load_config(*paths: str | Path) -> Config:
     for path in targets:
         merged = _deep_merge(merged, _load_yaml(path))
 
+    # The YAML goes in as its own settings source, not as init kwargs - see
+    # `_YAML_LAYER` for why.
+    token = _YAML_LAYER.set(merged)
     try:
-        # mypy cannot match a `**dict[str, object]` splat against a typed
-        # `__init__`, and it has to be a splat: `Config.model_validate(merged)`
-        # bypasses BaseSettings' sources, which would silently drop every
-        # environment override. Pydantic validates all of it at runtime - the
-        # ignore costs no safety, only a static check that cannot be expressed.
-        return Config(**merged)  # type: ignore[arg-type]
+        return Config()
     except ValueError as exc:
         # Pydantic's ValidationError subclasses ValueError. Chaining keeps the
         # per-field detail while giving callers one type to catch.
         joined = ", ".join(str(p) for p in targets)
         raise ConfigError(f"invalid config from [{joined}]:\n{exc}") from exc
+    finally:
+        _YAML_LAYER.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -461,9 +556,24 @@ def load_sweep(path: str | Path) -> SweepSpec:
     """Read a sweep manifest. Same error contract as `load_config`."""
     target = Path(path)
     try:
-        return SweepSpec(**_load_yaml(target))  # type: ignore[arg-type]
+        # A plain model, not settings: no sources to skip, so validate directly.
+        return SweepSpec.model_validate(_load_yaml(target))
     except ValueError as exc:
         raise ConfigError(f"invalid sweep manifest {target}:\n{exc}") from exc
+
+
+def sweep_run_name(sweep_name: str, lambda_value: float) -> str:
+    """The run name for one sweep point. One definition, two callers.
+
+    `:g` so 0.0 reads as "0" and 0.02 as "0.02" - these names become W&B run
+    names and result directory names, and "lam0.000000" is unreadable.
+
+    Extracted from `sweep_points` because `eval/frontier.py` has to find a
+    sweep's results on disk by name. Two copies of this format string would
+    diverge, and the symptom would be a frontier plot silently missing a point
+    while reporting that it read everything the manifest asked for.
+    """
+    return f"{sweep_name}-lam{lambda_value:g}"
 
 
 def sweep_points(spec: SweepSpec, *, root: str | Path | None = None) -> tuple[SweepPoint, ...]:
@@ -482,9 +592,7 @@ def sweep_points(spec: SweepSpec, *, root: str | Path | None = None) -> tuple[Sw
     return tuple(
         SweepPoint(
             lambda_value=value,
-            # `:g` so 0.0 reads as "0" and 0.02 as "0.02" - these names become
-            # W&B run names and directory names, and "lam0.000000" is unreadable.
-            run_name=f"{spec.name}-lam{value:g}",
+            run_name=sweep_run_name(spec.name, value),
             config=shared.with_lambda(value),
         )
         for value in spec.lambdas
