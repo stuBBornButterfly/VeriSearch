@@ -2054,6 +2054,8 @@ def test_the_server_command_names_what_eval_run_asks_for(tmp_path: Path) -> None
     assert command[command.index("--max-model-len") + 1] == str(CONTEXT_TOKENS)
     assert command[command.index("--max-lora-rank") + 1] == str(config.lora.r)
     assert f"lambda_frontier-lam0.05={adapter}" in command
+    # The request decides sampling, not the model's generation_config.json.
+    assert command[command.index("--generation-config") + 1] == "vllm"
 
 
 def test_with_no_adapters_only_the_base_model_is_served() -> None:
