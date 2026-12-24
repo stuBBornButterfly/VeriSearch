@@ -1,7 +1,8 @@
 # Failure cases
 
-Owner: Tahsinul Haque Dhrubo. Reward hacks, degenerate policies and surprises, written down the
-day they are seen.
+Owner: Tahsinul Haque Dhrubo (cases 1-5); Ayesha Siddika from 2026-12-24, when she took over the
+RL half (case 6 on). Reward hacks, degenerate policies and surprises, written down the day they
+are seen.
 
 PROJECT.md section 6: *"If hacking occurs, do not just patch it. Document it."* A silently
 patched hack is worth nothing to anyone; a documented one with its mitigation is the most
@@ -11,8 +12,8 @@ valuable content in the report.
 one, and P3 has not run at length. Five findings from building and first running the loop are
 recorded below, because the same rule applies to them: write it down the day it happens.
 
-**None of the five counts toward success criterion 10's "3+ failure cases".** Cases 1, 2, 4
-and 5 are engineering failures of mine; case 3 is what a dead reward looks like, not a hack.
+**None of cases 1-6 counts toward success criterion 10's "3+ failure cases".** Cases 1, 2, 4,
+5 and 6 are engineering failures; case 3 is what a dead reward looks like, not a hack.
 The cases that count have to come from real training, starting with the first long 1.5B run.
 
 ## 1. Unparseable generations trained on nothing
@@ -118,6 +119,27 @@ The cases that count have to come from real training, starting with the first lo
   gradient is unchanged: the group is still one optimizer step.
 - **What to watch:** 14.5 of 16 GB on the fake corpus. Real passages are longer, so real
   contexts are too. Peak memory goes in the first real run's report, and it decides B7.
+- **Status:** mitigated.
+
+## 6. The first real-retrieval run ran out of memory on step 26
+
+- **Seen:** 2026-12-24, the first 150-step overfit run on 20 training questions with the real
+  index, on an RTX 3060 (12 GB), with `configs/gpu_12gb.yaml`. Log:
+  `checkpoints/logs/overfit-20-oom-step26.log`.
+- **Symptom:** 25 good steps (37-58 s each, peak 10.2 GB), then `torch.OutOfMemoryError` in
+  the backward pass on step 26: "Tried to allocate 2.02 GiB ... 1.31 GiB is free".
+- **Diagnosis:** 2.02 GiB is the size of full-vocabulary log-probs (151,936 classes, float32)
+  for a completion of about 3,500 tokens, and the backward pass needs their gradient too. Real
+  passages made the contexts the fake corpus never did: the corpus runs to 19,246 characters a
+  passage (median 358, p99 1,848), and four searches of three passages can carry several long
+  ones. This is consequence 4 in `rl_method.md` section 1, which predicted log-prob memory as
+  the scaling wall; on 12 GB it arrived at 1.5B. Nothing also stopped an episode outgrowing
+  vLLM's 8,192-token window.
+- **Mitigation (#49):** TRL's fused (Liger) GRPO loss, `train.liger_loss`, computes the same
+  loss in chunks; TRL's Liger path keeps the env_mask, the vLLM importance ratio and the KL
+  term. And `retrieval.max_passage_chars: 1500` cuts passages at a word where they are made,
+  so the policy reads and the faithfulness scorer checks the same words; it affects 1.9% of
+  passages. The rerun passed step 30 at a 10.4 GB peak.
 - **Status:** mitigated.
 
 ## Format for each case
