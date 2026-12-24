@@ -116,6 +116,8 @@ module = [
     "matplotlib.*",
     "peft.*",
     "sentence_transformers.*",
+    "torch.*",
+    "transformers.*",
     "uvicorn.*",
     "vllm.*",
 ]
