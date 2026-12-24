@@ -230,6 +230,7 @@ def test_the_plan_names_the_source_and_its_wins(
     assert main(["--run", str(run), "--out", str(tmp_path / "sft"), "--plan"]) == 0
     out = capsys.readouterr().out
     assert "(6 questions, 3 exactly right)" in out
+    assert "loss         standard" in out
     assert not (tmp_path / "sft").exists()
 
 
