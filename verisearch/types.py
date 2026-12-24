@@ -1,23 +1,25 @@
 """Shared contract between the retrieval/eval half and the RL half.
 
-**STATUS: PROPOSAL. NOT AGREED. DO NOT MERGE.**
+**STATUS: AGREED on #2, 2026-10-22.** Proposed by Ayesha, approved by Dhrubo.
 
 PROJECT.md section 3 says these interfaces are agreed in P1 and then treated as
-stable, and KICKOFF.md allots 20 minutes of the first session to agreeing them
-together. This file exists so that meeting starts from something concrete
-instead of a blank page. Every `DECIDE:` block below is a question for that
-meeting, not a decision already taken.
+stable. Each `DECIDED:` block below records a question the proposal asked, the
+answer it got on #2, and why, so a later change starts from the reasoning
+rather than from the code. One answer lands in its own PR: the `Retriever`
+throughput question, answered by `search_batch` in #21.
 
-Ownership once agreed: shared. Changes after P1 exit need a PR both owners
-approve.
+Ownership: shared. Changes after P1 exit need a PR both owners approve.
 """
 
 from __future__ import annotations
 
+import re
+import unicodedata
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Closed sets. PROJECT.md section 3: "Enums for closed sets."
@@ -27,16 +29,24 @@ from pydantic import BaseModel, ConfigDict, Field
 class TurnKind(StrEnum):
     """What produced a turn, and therefore whether it carries loss.
 
-    THINK, SEARCH and ANSWER are emitted by the policy. INFO is injected by the
-    environment after a retrieval call - the policy did not write those tokens.
-    That distinction is the whole of loss masking, so it lives in the type
-    system rather than in a comment inside the rollout loop.
+    THINK, SEARCH, ANSWER and UNPARSED are emitted by the policy. INFO is
+    injected by the environment after a retrieval call - the policy did not
+    write those tokens. That distinction is the whole of loss masking, so it
+    lives in the type system rather than in a comment inside the rollout loop.
     """
 
     THINK = "think"
     SEARCH = "search"
     INFO = "info"
     ANSWER = "answer"
+    # DECIDED: a generation in which the parser found no turn at all - bare
+    # prose, which a small policy writes early in training. Dhrubo's request, on
+    # #2, from the first GRPO runs (#31; case 1 in `failure_cases.md`). The
+    # tokens exist and carry loss, because a failed attempt is what GRPO pushes
+    # down. It is not THINK: recorded as one, the trajectory dump reads
+    # "reasoned and gave up" where the policy ignored the format, and section 15
+    # has those dumps read by eye.
+    UNPARSED = "unparsed"
 
 
 class Termination(StrEnum):
@@ -73,6 +83,32 @@ class Entailment(StrEnum):
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
+_QUERY_PUNCTUATION = re.compile(r"[^\w\s]")
+_QUERY_ARTICLES = re.compile(r"\b(a|an|the)\b")
+
+
+def _normalize_query(text: str) -> str:
+    """Canonical form for deciding that two searches are the same search.
+
+    Deliberately aggressive, for the same reason `data.normalize_question` is:
+    a false positive costs one unfair -0.1, while a false negative means the
+    duplicate penalty can be dodged with a space and section 6's retrieval-cost
+    mechanism leaks. Accents folded, case dropped, punctuation and articles
+    removed, whitespace collapsed.
+
+    How aggressive this should be is reward design and therefore Dhrubo's call -
+    strip-and-casefold is the floor he asked for and this is the ceiling. It is
+    one function to change.
+
+    Duplicated from `data.datasets.normalize_question` on purpose: `types.py` is
+    the base of the dependency graph and imports from no module in the package.
+    Both should move to a shared `verisearch/text.py` once one exists, along
+    with `eval.metrics.normalize_title`.
+    """
+    folded = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    depunctuated = _QUERY_PUNCTUATION.sub(" ", folded.lower())
+    return " ".join(_QUERY_ARTICLES.sub(" ", depunctuated).split())
+
 
 class Passage(BaseModel):
     """One retrieved chunk. Produced by Ayesha's retriever, consumed by Dhrubo's env."""
@@ -83,31 +119,32 @@ class Passage(BaseModel):
     title: str
     text: str
     score: float | None = None
-    # DECIDE: keep `score`? The reward never reads it; eval needs it for
-    # recall@k, and a fake retriever has nothing meaningful to put there - hence
-    # `| None`. The alternative is dropping it here and returning scores
-    # alongside, which keeps Passage honest and complicates the signature.
+    # DECIDED on #2: keep `score`, optional. The reward never reads it; eval
+    # needs it for recall@k, and a fake retriever has nothing meaningful to put
+    # there - hence `| None`. The alternative was dropping it here and returning
+    # scores alongside, which keeps Passage honest and complicates the signature.
 
 
 class Turn(BaseModel):
     """One segment of a trajectory.
 
-    DECIDE - the most important question in this file. Does a Turn carry its
-    token ids?
+    DECIDED on #2: yes, a Turn carries its token ids. The most important
+    question in this file.
 
-    If yes, loss masking becomes a pure function of the trajectory, and
+    With them, loss masking is a pure function of the trajectory, and
     `tests/test_masking.py` - mandatory and blocking per PROJECT.md section 3 -
-    can assert on a plain data structure with no model and no GPU. That is the
+    asserts on a plain data structure with no model and no GPU. That is the
     highest-value test in the project and it should be cheap to write.
 
-    If no, masking lives inside the rollout loop and testing it needs a
-    tokenizer and a forward pass. The bug it guards against is invisible in
-    training curves, so an expensive test is a test that rots.
+    Without them, masking lives inside the rollout loop and testing it needs a
+    tokenizer and a forward pass. The blocking pipeline installs `[dev]` only,
+    so that test could not run there at all - and the bug it guards against is
+    invisible in training curves, so a test that cannot run is a test that rots.
 
-    Cost of yes: memory and JSONL size - eight rollouts x four turns x a few
-    hundred tokens, held for a whole group. Mitigation is the empty-tuple
-    default below: populate during training, leave empty when trajectories are
-    built for reading or eval.
+    Cost: memory and JSONL size - eight rollouts x four turns x a few hundred
+    tokens, held for a whole group. Mitigation is the empty-tuple default
+    below: populate during training, leave empty when trajectories are built
+    for reading or eval.
     """
 
     model_config = _FROZEN
@@ -143,20 +180,33 @@ class FaithfulnessResult(BaseModel):
     model_config = _FROZEN
 
     claims: tuple[Claim, ...]
+    # DECIDED: `score` is 0.0 when `claims` is empty. Dhrubo's call, on #2, as
+    # reward design: 1.0 would be a safe harbour, paying `w_a * 1.0 = 0.5` for
+    # answering in unfalsifiable language, which beats trying and being partly
+    # unsupported. It does punish an honest "the passages do not say", which is
+    # accepted because correctness dominates and the canaries will show it.
+    # `tests/test_rewards.py` gets a case for it.
     score: float = Field(ge=0.0, le=1.0)
-    # DECIDE: what is `score` when `claims` is empty?
-    #   0.0  - punishes an answer with no checkable claims. Also punishes an
-    #          honest "the passages do not say", which may be behaviour we want.
-    #   1.0  - vacuously faithful. Invites a degenerate "I don't know" policy.
-    #   None - forces every caller to branch. Honest, and annoying.
-    # A reward-design question, not a typing one, so it belongs to the session.
-    # Whatever we pick, `tests/test_rewards.py` gets a case for it.
 
     @property
-    def unsupported_rate(self) -> float:
-        """Headline metric from PROJECT.md section 9. 0.0 when there are no claims."""
+    def unsupported_rate(self) -> float | None:
+        """Headline metric from PROJECT.md section 9. None when there are no claims.
+
+        Not 0.0. An answer with nothing checkable in it is not perfectly
+        faithful - it is unmeasured, and 0.0 is the best possible value this
+        metric can take. Reporting it would mean a policy that learned to answer
+        in unfalsifiable language appears at the top of the headline
+        hallucination number, which is the opposite of what section 9 asks this
+        metric to detect. It would also contradict `score` scoring that same
+        trajectory 0.0 - the two numbers describing one trajectory as both the
+        worst and the best possible.
+
+        None propagates: `eval.harness.aggregate` drops it from the mean rather
+        than counting it as a zero, and a run where it is None for every example
+        reports `n/a` instead of a flattering number nobody measured.
+        """
         if not self.claims:
-            return 0.0
+            return None
         unsupported = sum(1 for c in self.claims if c.label is not Entailment.ENTAILED)
         return unsupported / len(self.claims)
 
@@ -164,11 +214,11 @@ class FaithfulnessResult(BaseModel):
 class Trajectory(BaseModel):
     """One complete episode. The unit everything downstream reads.
 
-    DECIDE: flat `turns` tuple, as proposed here, or a nested structure of
-    (think, search, info) steps? Flat serializes cleanly to JSONL and is easy to
-    read by eye - and PROJECT.md section 15 requires reading raw trajectories
-    after every significant change. Nested makes "how many searches" structural
-    rather than a count. Proposing flat, with counts as computed properties.
+    DECIDED on #2: a flat `turns` tuple, not a nested structure of (think,
+    search, info) steps. Flat serializes cleanly to JSONL and is easy to read by
+    eye - and PROJECT.md section 15 requires reading raw trajectories after
+    every significant change. Nested would make "how many searches" structural
+    rather than a count; here the counts are computed properties instead.
     """
 
     model_config = _FROZEN
@@ -181,6 +231,29 @@ class Trajectory(BaseModel):
     turns: tuple[Turn, ...]
     answer: str | None
     termination: Termination
+    # Which parse failure ended the episode, when one did. `Termination` records
+    # *that* parsing failed and `ParseFailure` had no field until now, so the
+    # category existed in the type system and reached no reader: section 9 wants
+    # a failure breakdown and `eval.metrics.classify_failure` cannot recover the
+    # reason from anything else stored here. None for every episode that parsed.
+    parse_failure: ParseFailure | None = None
+
+    @model_validator(mode="after")
+    def _a_parse_error_says_which(self) -> Self:
+        """PARSE_ERROR without a reason is a row nobody can act on.
+
+        Beyond what the review asked for - the finding was the field alone. The
+        validator is what stops the field being optional in practice, which is
+        how `ParseFailure` became unreachable in the first place. Drop it if the
+        episode loop has a case where the category genuinely is not known.
+        """
+        if self.termination is Termination.PARSE_ERROR and self.parse_failure is None:
+            raise ValueError(
+                "termination=parse_error requires parse_failure to name the category; "
+                "section 3 requires a parser test per category and section 9 a failure "
+                "breakdown, and neither can be built from 'it failed'"
+            )
+        return self
 
     @property
     def search_queries(self) -> tuple[str, ...]:
@@ -193,9 +266,15 @@ class Trajectory(BaseModel):
 
     @property
     def n_duplicate_queries(self) -> int:
-        """Feeds the -0.1 duplicate-query penalty in PROJECT.md section 6."""
+        """Feeds the -0.1 duplicate-query penalty in PROJECT.md section 6.
+
+        Counted on a normalised form. Comparing raw strings makes the penalty
+        avoidable with a trailing space, which is a reward hack the policy can
+        find by accident and which would show up as a duplicate rate that falls
+        during training while the behaviour does not change.
+        """
         queries = self.search_queries
-        return len(queries) - len(set(queries))
+        return len(queries) - len({_normalize_query(q) for q in queries})
 
     @property
     def retrieved_passages(self) -> tuple[Passage, ...]:
@@ -206,25 +285,26 @@ class Trajectory(BaseModel):
 class RewardBreakdown(BaseModel):
     """Per-component reward values plus the composed total.
 
-    DECIDE: should `RewardComponent.__call__` return a bare float, as PROJECT.md
-    section 3 writes it, or should composition produce this?
+    DECIDED on #2: components stay `-> float`, as PROJECT.md section 3 writes
+    them, and `rewards/compose.py` builds this. Nothing in the protocol changes.
 
-    For: PROJECT.md section 6 names four reward hacks and makes documenting them
-    a deliverable. You cannot see "faithfulness went flat while correctness
-    rose" in a scalar. Per-component values have to reach W&B and the trajectory
-    dump, which means surviving composition.
+    Why this exists: PROJECT.md section 6 names four reward hacks and makes
+    documenting them a deliverable. You cannot see "faithfulness went flat while
+    correctness rose" in a scalar. Per-component values have to reach W&B and
+    the trajectory dump, which means surviving composition.
 
-    Against: it couples every component to a container type and dilutes the
-    pure-function rule in section 3.
-
-    Proposing: components stay `-> float` per the existing contract, and
-    `rewards/compose.py` builds this. Nothing in the protocol changes.
+    Why components do not return it: that would couple every component to a
+    container type and dilute the pure-function rule in section 3.
     """
 
     model_config = _FROZEN
 
-    components: dict[str, float]
-    penalties: dict[str, float] = Field(default_factory=dict)
+    # `Mapping`, not `dict`. `frozen=True` blocks attribute assignment and not
+    # `breakdown.components["correctness"] = 9.0`, so a dict here is a mutable
+    # hole in a model section 3 calls immutable - and this is the object whose
+    # per-component values reach W&B and the trajectory dump.
+    components: Mapping[str, float]
+    penalties: Mapping[str, float] = Field(default_factory=dict)
     total: float
 
 
@@ -249,25 +329,34 @@ class Retriever(Protocol):
 
     def search(self, query: str, k: int) -> list[Passage]: ...
 
-    # DECIDE - the throughput question. GRPO generates a group of 8 rollouts at
-    # once, so 8 searches arrive together, and the real retriever is an HTTP
-    # service. A sync single-query protocol serializes all 8 behind one socket.
+    # DECIDED on #2: option (b), now rather than at P3.
     #
-    #   a) leave it sync and single. Simplest, and rollout throughput may not be
-    #      retrieval-bound at group 8. Measure before deciding.
-    #   b) add `search_batch(queries: list[str], k: int) -> list[list[Passage]]`
-    #      as a second method. Batches the hot path, keeps fakes trivial.
-    #   c) go async. Correct, and it infects the whole training loop including
-    #      the vLLM calls.
+    # The throughput question was whether a sync single-query protocol
+    # serialises a GRPO group behind one socket. It does: the rollout loop makes
+    # one `generate()` call per turn across all live rollouts, so up to
+    # `group_size` queries are in hand at once, and the real retriever is an
+    # HTTP service.
     #
-    # Proposing (a) now, (b) at P3 if profiling says retrieval is the
-    # bottleneck, (c) only with evidence. Dhrubo owns the measurement.
+    # Taken now because the cost is asymmetric. Today it is one method on the
+    # fakes - `LocalRetriever` and `HttpRetriever` already implement it and the
+    # service already has `handle_batch_search`, so the capability existed and
+    # only the shared contract was missing it. At P3 the same change rewrites
+    # the hot loop and every fake, during the phase where the training curve is
+    # the thing being debugged.
+    #
+    # Option (c), async, still needs evidence. It infects the whole training
+    # loop including the vLLM calls, and batching is the cheaper half of it.
+    def search_batch(self, queries: Sequence[str], k: int) -> list[list[Passage]]: ...
 
 
 class FaithfulnessScorer(Protocol):
     """Ayesha implements (NLI, offline). Never called inside the training hot loop."""
 
-    def score(self, answer: str, passages: list[Passage]) -> FaithfulnessResult: ...
+    # `Sequence`, not `list`: `Trajectory.retrieved_passages` is a tuple, so a
+    # `list` parameter means every caller writes `list(...)` to get past mypy -
+    # a cast that exists only to satisfy a signature. Returns stay `list`, which
+    # is the concrete type an implementation actually builds.
+    def score(self, answer: str, passages: Sequence[Passage]) -> FaithfulnessResult: ...
 
 
 class RewardComponent(Protocol):
@@ -278,19 +367,20 @@ class RewardComponent(Protocol):
     def __call__(self, traj: Trajectory) -> float: ...
 
 
-# DECIDE: add `@runtime_checkable` to these three? It lets `tests/conftest.py`
-# assert the fakes satisfy the protocol via `isinstance`, which catches a fake
+# DECIDED on #2: no `@runtime_checkable` on these three. It would let a test
+# assert the fakes satisfy the protocols via `isinstance`, catching a fake
 # drifting out of sync with the real implementation - exactly the failure mode
-# that makes fakes dangerous. mypy already checks this statically at every call
-# site, so it only buys a clearer test failure message.
+# that makes fakes dangerous. `testing.fakes.conformance_witnesses` (#9)
+# already catches that statically under `mypy --strict`, so it would only buy
+# a clearer failure message.
 
-# DECIDE: where does the GRPO group type live? Advantage is
+# DECIDED on #2: the GRPO group type is Dhrubo's, in `train/`. Advantage is
 # `(r_i - mean(r)) / std(r)` over a group of 8, so something must hold the
-# group. If only `train/grpo.py` ever sees it, it belongs in `train/`. If eval
-# reads groups out of a dump to inspect within-group variance, it crosses the
-# boundary and belongs here. Leaning: Dhrubo's, in `train/`, until eval needs it.
+# group, and only `train/grpo.py` sees it. If eval ever reads groups out of a
+# dump to inspect within-group variance, it crosses the boundary and moves
+# here, in a PR both owners approve.
 
-# DECIDE: embeddings. PROJECT.md section 3 mandates
-# `numpy.typing.NDArray[np.float32]` over bare `np.ndarray`. Nothing here needs
-# an array yet - the embedder is internal to `retrieval/`. Add an `Embedding`
-# alias only once a second module starts passing vectors around.
+# DECIDED on #2: no `Embedding` alias yet. PROJECT.md section 3 mandates
+# `numpy.typing.NDArray[np.float32]` over bare `np.ndarray`, but nothing here
+# needs an array - the embedder is internal to `retrieval/`. Add the alias once
+# a second module starts passing vectors around.
