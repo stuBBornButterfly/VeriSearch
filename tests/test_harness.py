@@ -404,13 +404,15 @@ def test_precision_is_none_not_zero_when_nothing_was_retrieved() -> None:
     assert result.recall_at_k == 0.0
 
 
-def test_recall_is_none_when_the_dataset_ships_no_supporting_titles() -> None:
-    """Bamboogle does not. Reporting 0.0 would read as a retrieval failure on a
-    dataset that never said what the right paragraphs were."""
+def test_retrieval_quality_is_none_when_the_dataset_ships_no_supporting_titles() -> None:
+    """Bamboogle does not, and Musique as prepared does not. Reporting 0.0 would
+    read as a retrieval failure on a dataset that never said what the right
+    paragraphs were - for precision as much as for recall."""
     example = make_example("q1", titles=())
     result = score_example(example, make_trajectory(example))
+    assert result.n_retrieved > 0
     assert result.recall_at_k is None
-    assert result.precision_at_k == 0.0
+    assert result.precision_at_k is None
 
 
 def test_unsupported_rate_is_none_when_the_episode_never_answered() -> None:
