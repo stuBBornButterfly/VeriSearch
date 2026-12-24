@@ -2009,3 +2009,65 @@ def test_train_sample_refuses_files_sharing_question_ids(
     ]
     assert main(argv) == 2
     assert "drawn questions in the files" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# serve-policy - one vLLM for the base model and every adapter
+# ---------------------------------------------------------------------------
+
+
+def make_run(checkpoints: Path, name: str, *, finished: bool = True) -> Path:
+    run = checkpoints / name
+    (run / "adapter").mkdir(parents=True)
+    if finished:
+        (run / "adapter" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    return run
+
+
+def test_every_finished_run_is_served_under_its_run_name(tmp_path: Path) -> None:
+    from verisearch.cli import trained_adapters
+
+    make_run(tmp_path, "lambda_frontier-lam0.05")
+    make_run(tmp_path, "sft")
+    make_run(tmp_path, "died-halfway", finished=False)
+    (tmp_path / "logs").mkdir()
+    assert trained_adapters(tmp_path) == [
+        ("lambda_frontier-lam0.05", tmp_path / "lambda_frontier-lam0.05" / "adapter"),
+        ("sft", tmp_path / "sft" / "adapter"),
+    ]
+    assert trained_adapters(tmp_path / "absent") == []
+
+
+def test_the_server_command_names_what_eval_run_asks_for(tmp_path: Path) -> None:
+    from verisearch.cli import policy_server_command
+    from verisearch.train.grpo import CONTEXT_TOKENS
+
+    config = load_config()
+    adapter = tmp_path / "lambda_frontier-lam0.05" / "adapter"
+    command = policy_server_command(
+        config, [("lambda_frontier-lam0.05", adapter)], vllm="vllm", port=8001, gpu_memory=0.6
+    )
+    assert command[:3] == ["vllm", "serve", config.model.policy_repo]
+    assert command[command.index("--port") + 1] == "8001"
+    assert command[command.index("--max-model-len") + 1] == str(CONTEXT_TOKENS)
+    assert command[command.index("--max-lora-rank") + 1] == str(config.lora.r)
+    assert f"lambda_frontier-lam0.05={adapter}" in command
+
+
+def test_with_no_adapters_only_the_base_model_is_served() -> None:
+    from verisearch.cli import policy_server_command
+
+    command = policy_server_command(load_config(), [], vllm="vllm", port=8001, gpu_memory=0.6)
+    assert "--enable-lora" not in command
+
+
+def test_serve_policy_plans_and_refuses_a_bad_memory_share(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_run(tmp_path, "sft")
+    assert main(["--plan", "serve-policy", "--checkpoints", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "adapter     sft = " in out
+    assert "nothing started" in out
+    assert main(["--plan", "serve-policy", "--gpu-memory", "1.2"]) == 2
+    assert "--gpu-memory must be in" in capsys.readouterr().err
