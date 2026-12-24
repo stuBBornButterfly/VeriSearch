@@ -116,6 +116,7 @@ module = [
     "matplotlib.*",
     "peft.*",
     "sentence_transformers.*",
+    "uvicorn.*",
     "vllm.*",
 ]
 ignore_missing_imports = true
