@@ -253,7 +253,7 @@ def test_a_service_searching_at_another_depth_is_refused() -> None:
     """The same index searched shallower is a different retriever."""
     health, meta = _health()
     shallow = health.model_copy(update={"ef_search": 64})
-    with pytest.raises(EvalError, match="efSearch=64, but this eval's config says 1024"):
+    with pytest.raises(EvalError, match="efSearch=64, this config 1024"):
         check_serving(shallow, context(examples(2), meta.retriever_fingerprint), ef_search=1024)
 
 
@@ -274,3 +274,15 @@ def test_a_service_cutting_passages_differently_is_refused() -> None:
             ef_search=1024,
             max_passage_chars=1500,
         )
+
+
+def test_a_service_matching_the_config_has_no_mismatch() -> None:
+    from verisearch.eval.execute import retrieval_mismatch
+
+    health, _ = _health()
+    deep = health.model_copy(update={"ef_search": 1024, "max_passage_chars": 1500})
+    assert retrieval_mismatch(deep, ef_search=1024, max_passage_chars=1500) is None
+    assert retrieval_mismatch(deep, ef_search=None, max_passage_chars=1500) is None
+    assert "cuts passages at 1500" in str(
+        retrieval_mismatch(deep, ef_search=1024, max_passage_chars=None)
+    )

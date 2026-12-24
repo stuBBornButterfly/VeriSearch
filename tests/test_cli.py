@@ -2119,3 +2119,48 @@ def test_serve_policy_shows_the_sampler_setting_in_its_plan(
     monkeypatch.delenv("VLLM_USE_FLASHINFER_SAMPLER", raising=False)
     assert main(["--plan", "serve-policy", "--checkpoints", "absent"]) == 0
     assert "env         VLLM_USE_FLASHINFER_SAMPLER=0" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# serve-api: the policy server serve-bench measures
+# ---------------------------------------------------------------------------
+
+
+def test_serve_api_plans_the_base_model_at_serve_url(capsys: pytest.CaptureFixture[str]) -> None:
+    config = load_config()
+    assert main(["--plan", "serve-api"]) == 0
+    out = capsys.readouterr().out
+    assert f"policy      {config.model.policy_repo} at http://127.0.0.1:8001" in out
+    assert "adapter     - (base model)" in out
+    assert f"{config.model.prompt_format.value} prompts" in out
+    assert f"serving     {config.serve.url} (serve.url)" in out
+    assert "nothing started" in out
+
+
+def test_serve_api_checks_an_adapter_as_eval_run_does(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    checkpoint = write_checkpoint(tmp_path / "ckpt")
+    assert main(["--plan", "serve-api", "--model", "a", "--checkpoint", str(checkpoint)]) == 0
+    assert f"adapter     {checkpoint}" in capsys.readouterr().out
+
+    other = write_checkpoint(tmp_path / "other", search_budget=2)
+    assert main(["--plan", "serve-api", "--model", "a", "--checkpoint", str(other)]) == 2
+    assert "trained with search_budget=2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--model", "--checkpoint"])
+def test_serve_api_takes_model_and_checkpoint_together(
+    flag: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--plan", "serve-api", flag, "x"]) == 2
+    assert "go together" in capsys.readouterr().err
+
+
+def test_serve_api_refuses_a_serve_url_it_cannot_listen_on(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    overlay = tmp_path / "bad.yaml"
+    overlay.write_text("serve:\n  url: https://example.org\n", "utf-8")
+    assert main(["--plan", "serve-api", "--config", str(DEFAULT_CONFIG_PATH), str(overlay)]) == 2
+    assert "serve.url must look like http://host:port" in capsys.readouterr().err
