@@ -29,6 +29,7 @@ import io
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from verisearch.config import DEFAULT_CONFIG_PATH, ConfigError, load_config, load_sweep
 from verisearch.data.build_corpus import load_corpus, summarize_corpus
@@ -71,7 +72,9 @@ from verisearch.retrieval.index import (
     DEFAULT_EF_SEARCH,
     DEFAULT_HNSW_M,
     BruteForceIndex,
+    IndexMeta,
     VectorIndexError,
+    check_compatible,
     load_meta,
 )
 from verisearch.serve.benchmark import BenchError, HttpPolicyClient, run_benchmark, write_bench
@@ -297,6 +300,78 @@ def _build(  # pragma: no cover - only reached once vectors exist
             ef_search=args.ef_search,
         )
     return BruteForceIndex.build(vectors, doc_ids, spec)
+
+
+def serve_retrieval(args: argparse.Namespace) -> int:
+    """Serve a built index over HTTP: what real training and the policy server search.
+
+    Training's `HttpRetriever` calls `retrieval.service_url`, so the address is
+    read from that URL rather than from a second copy here that could drift
+    from it. The embedder flags must describe the index: they are checked
+    against its `meta.json` before anything is loaded, because a mismatch would
+    otherwise serve plausible nonsense for a whole training run.
+    """
+    index_dir = Path(args.index)
+    corpus_path = Path(args.corpus)
+    spec = _spec_from_args(args)
+    try:
+        config = load_config(*args.config)
+        host, port = _host_and_port(config.retrieval.service_url)
+        meta = load_meta(index_dir)
+        check_compatible(meta, spec)
+    except _EXPECTED as exc:
+        return _fail(str(exc))
+    if not corpus_path.is_file():
+        return _fail(f"corpus file not found: {corpus_path}")
+
+    print(f"index       {index_dir} ({meta.index_type}, {meta.n_vectors} vectors)")
+    print(f"embedder    {meta.embedder_model} fingerprint={meta.embedder_fingerprint}")
+    print(f"corpus      {corpus_path} fingerprint={meta.corpus_fingerprint}")
+    print(f"serving     http://{host}:{port} (retrieval.service_url)")
+
+    if args.plan:
+        print("\nplan only, nothing started. Drop --plan to serve.")
+        return 0
+
+    return _serve(index_dir, corpus_path, spec, meta, host, port)
+
+
+def _host_and_port(url: str) -> tuple[str, int]:
+    """`http://host:port` from the config, or a ConfigError naming the value."""
+    parts = urlsplit(url)
+    if parts.scheme != "http" or not parts.hostname or parts.port is None:
+        raise ConfigError(f"retrieval.service_url must look like http://host:port, got {url!r}")
+    return parts.hostname, parts.port
+
+
+def _serve(  # pragma: no cover - needs the [retrieval] extra and a built index
+    index_dir: Path,
+    corpus_path: Path,
+    spec: EmbedderSpec,
+    meta: IndexMeta,
+    host: str,
+    port: int,
+) -> int:
+    """Load the index, the documents and the embedder, then block serving.
+
+    Every decision is above, in `serve_retrieval`; this is the loading and the
+    server loop, which CI cannot run.
+    """
+    import uvicorn
+
+    from verisearch.retrieval.client import LocalRetriever, load_doc_store
+    from verisearch.retrieval.index import load_index
+    from verisearch.retrieval.service import create_app
+
+    try:
+        retriever = LocalRetriever(
+            load_index(index_dir, spec), _load_embedder(spec), load_doc_store(corpus_path)
+        )
+    except _EXPECTED as exc:
+        return _fail(str(exc))
+    print(f"ready       {retriever.n_docs} documents")
+    uvicorn.run(create_app(retriever, meta, retriever.n_docs), host=host, port=port)
+    return 0
 
 
 def eval_context(args: argparse.Namespace) -> int:
@@ -629,6 +704,20 @@ def _add_build_index(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     parser = subparsers.add_parser("build-index", help="embed a corpus and build a vector index")
     parser.add_argument("--corpus", required=True, help="corpus JSONL from build_corpus")
     parser.add_argument("--out", required=True, help="directory to write the index into")
+    _add_embedder_args(parser)
+    parser.add_argument("--index-type", choices=("brute", "hnsw"), default="hnsw")
+    parser.add_argument("--hnsw-m", type=int, default=DEFAULT_HNSW_M)
+    parser.add_argument("--ef-construction", type=int, default=DEFAULT_EF_CONSTRUCTION)
+    parser.add_argument("--ef-search", type=int, default=DEFAULT_EF_SEARCH)
+    parser.add_argument(
+        "--force", action="store_true", help="overwrite an index that is already there"
+    )
+    parser.set_defaults(handler=build_index)
+
+
+def _add_embedder_args(parser: argparse.ArgumentParser) -> None:
+    """The flags `EmbedderSpec` is built from. Shared, so the index and the
+    service that serves it cannot default differently."""
     parser.add_argument("--model", default=DEFAULT_EMBEDDER_MODEL)
     parser.add_argument("--dim", type=int, default=DEFAULT_EMBEDDER_DIM)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
@@ -643,14 +732,22 @@ def _add_build_index(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
         action="store_true",
         help="store raw vectors. Inner product then stops equalling cosine.",
     )
-    parser.add_argument("--index-type", choices=("brute", "hnsw"), default="hnsw")
-    parser.add_argument("--hnsw-m", type=int, default=DEFAULT_HNSW_M)
-    parser.add_argument("--ef-construction", type=int, default=DEFAULT_EF_CONSTRUCTION)
-    parser.add_argument("--ef-search", type=int, default=DEFAULT_EF_SEARCH)
-    parser.add_argument(
-        "--force", action="store_true", help="overwrite an index that is already there"
+
+
+def _add_serve_retrieval(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "serve-retrieval", help="serve a built index at retrieval.service_url"
     )
-    parser.set_defaults(handler=build_index)
+    parser.add_argument("--index", required=True, help="index directory from build-index")
+    parser.add_argument("--corpus", required=True, help="the corpus JSONL the index was built on")
+    parser.add_argument(
+        "--config",
+        nargs="+",
+        default=[str(DEFAULT_CONFIG_PATH)],
+        help="config YAML files, merged left to right; the address is retrieval.service_url",
+    )
+    _add_embedder_args(parser)
+    parser.set_defaults(handler=serve_retrieval)
 
 
 def _add_eval_context(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -760,6 +857,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_prepare_data(subparsers)
     _add_build_index(subparsers)
+    _add_serve_retrieval(subparsers)
     _add_eval_context(subparsers)
     _add_eval_report(subparsers)
     _add_frontier(subparsers)

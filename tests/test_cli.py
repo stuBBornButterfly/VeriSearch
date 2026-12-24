@@ -381,6 +381,103 @@ def test_build_index_without_the_retrieval_extra_says_how_to_install_it(
 
 
 # ---------------------------------------------------------------------------
+# serve-retrieval - what real training searches
+# ---------------------------------------------------------------------------
+
+
+def serve_retrieval_argv(tmp_path: Path, *extra: str) -> list[str]:
+    """`serve-retrieval` over a real on-disk index, with flags that match it."""
+    return [
+        "serve-retrieval",
+        "--index",
+        str(build_real_index(tmp_path / "index")),
+        "--corpus",
+        str(write_corpus_file(tmp_path / "corpus.jsonl")),
+        "--model",
+        SPEC.model_name,
+        "--dim",
+        str(SPEC.dim),
+        *extra,
+    ]
+
+
+def test_serve_retrieval_plans_at_the_address_training_calls(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The address comes from retrieval.service_url, the URL `HttpRetriever`
+    uses, so the two cannot disagree."""
+    code = main(["--plan", *serve_retrieval_argv(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "serving     http://127.0.0.1:8000" in out
+    assert f"fingerprint={load_meta(tmp_path / 'index').corpus_fingerprint}" in out
+    assert "nothing started" in out
+
+
+def test_serve_retrieval_refuses_flags_that_do_not_describe_the_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Checked against meta.json before anything loads. Without --model the
+    default embedder is used, and it is not the one this index was built with."""
+    argv = serve_retrieval_argv(tmp_path)
+    at = argv.index("--model")
+    del argv[at : at + 2]
+    code = main(["--plan", *argv])
+    assert code == 2
+    assert "rebuild the index" in capsys.readouterr().err
+
+
+def test_serve_retrieval_without_an_index_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = serve_retrieval_argv(tmp_path)
+    argv[argv.index("--index") + 1] = str(tmp_path / "absent")
+    assert main(["--plan", *argv]) == 2
+    assert "no index metadata" in capsys.readouterr().err
+
+
+def test_serve_retrieval_without_the_corpus_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = serve_retrieval_argv(tmp_path)
+    argv[argv.index("--corpus") + 1] = str(tmp_path / "absent.jsonl")
+    assert main(["--plan", *argv]) == 2
+    assert "corpus file not found" in capsys.readouterr().err
+
+
+def test_serve_retrieval_hands_the_checked_inputs_to_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without --plan it serves. The loading and the server loop need the
+    [retrieval] extra, so they are replaced here; what reaches them is checked."""
+    import verisearch.cli as cli
+
+    seen: list[tuple[Path, Path, str, int]] = []
+
+    def fake_serve(
+        index_dir: Path, corpus: Path, spec: EmbedderSpec, meta: object, host: str, port: int
+    ) -> int:
+        assert spec == SPEC
+        seen.append((index_dir, corpus, host, port))
+        return 0
+
+    monkeypatch.setattr(cli, "_serve", fake_serve)
+    assert main(serve_retrieval_argv(tmp_path)) == 0
+    assert seen == [(tmp_path / "index", tmp_path / "corpus.jsonl", "127.0.0.1", 8000)]
+
+
+@pytest.mark.parametrize("url", ["https://127.0.0.1:8000", "http://127.0.0.1", "127.0.0.1:8000"])
+def test_serve_retrieval_refuses_a_service_url_it_cannot_listen_on(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], url: str
+) -> None:
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(f"retrieval:\n  service_url: {url}\n", encoding="utf-8")
+    argv = serve_retrieval_argv(tmp_path, "--config", str(DEFAULT_CONFIG_PATH), str(overlay))
+    assert main(["--plan", *argv]) == 2
+    assert "must look like http://host:port" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
 # eval-context - the keystone
 # ---------------------------------------------------------------------------
 
