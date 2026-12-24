@@ -31,7 +31,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from verisearch.config import DEFAULT_CONFIG_PATH, Config, ConfigError, load_config, load_sweep
+from verisearch.config import (
+    DEFAULT_CONFIG_PATH,
+    Config,
+    ConfigError,
+    load_config,
+    load_sweep,
+    sweep_points,
+)
 from verisearch.data.build_corpus import load_corpus, summarize_corpus
 from verisearch.data.datasets import (
     DATASET_SPECS,
@@ -621,6 +628,27 @@ def eval_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def sweep_points_command(args: argparse.Namespace) -> int:
+    """`scripts/04_sweep.sh`: one line per point - run name, lambda, run directory.
+
+    The script loops over these to train and evaluate each point. Printed by
+    the same `sweep_points` the frontier reads, so a script cannot name a run
+    differently from where the frontier looks for it.
+    """
+    try:
+        spec = load_sweep(Path(args.manifest))
+        points = sweep_points(spec, root=args.root)
+    except _EXPECTED as exc:
+        return _fail(str(exc))
+    if args.configs:
+        print(" ".join(str(path) for path in spec.base))
+        return 0
+    for point in points:
+        value = point.config.reward.lambda_retrieval_cost
+        print(f"{point.run_name}\t{value:g}\t{spec.output_dir / point.run_name}")
+    return 0
+
+
 def frontier(args: argparse.Namespace) -> int:
     """`scripts/04_sweep.sh`, final step. Manifest in, frontier table out.
 
@@ -968,6 +996,18 @@ def _add_eval_report(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     parser.set_defaults(handler=eval_report)
 
 
+def _add_sweep_points(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "sweep-points", help="list a sweep's points: run name, lambda, run directory"
+    )
+    parser.add_argument("--manifest", required=True, help="sweep manifest YAML")
+    parser.add_argument("--root", default=None, help="resolves the manifest's relative paths")
+    parser.add_argument(
+        "--configs", action="store_true", help="print the base config files instead"
+    )
+    parser.set_defaults(handler=sweep_points_command)
+
+
 def _add_frontier(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser("frontier", help="build the accuracy vs retrieval frontier")
     parser.add_argument("--manifest", required=True, help="sweep manifest YAML")
@@ -1054,6 +1094,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_eval_context(subparsers)
     _add_eval_run(subparsers)
     _add_eval_report(subparsers)
+    _add_sweep_points(subparsers)
     _add_frontier(subparsers)
     _add_regression_set(subparsers)
     _add_eval_regression(subparsers)

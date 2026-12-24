@@ -1751,3 +1751,61 @@ def test_eval_run_hands_the_checked_inputs_to_the_runner(
     monkeypatch.setattr(cli, "_execute", fake_execute)
     assert main(eval_run_argv(tmp_path, "no_retrieval")) == 0
     assert seen == [("no_retrieval", load_config().model.policy_repo, 3)]
+
+
+# ---------------------------------------------------------------------------
+# sweep-points - what 04_sweep.sh loops over
+# ---------------------------------------------------------------------------
+
+
+def test_sweep_points_names_each_run_where_the_frontier_will_look(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One definition of a run's name and directory, shared with the frontier."""
+    from pathlib import Path as RealPath
+
+    from verisearch.config import sweep_run_name
+
+    manifest = write_manifest(tmp_path / "configs" / "sweep_lambda.yaml")
+    assert (
+        main(
+            [
+                "sweep-points",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(DEFAULT_CONFIG_PATH.parent.parent),
+            ]
+        )
+        == 0
+    )
+    rows = [line.split("\t") for line in capsys.readouterr().out.splitlines()]
+    assert [row[1] for row in rows] == ["0", "0.02", "0.05", "0.1"]
+    for run, value, directory in rows:
+        assert run == sweep_run_name("lambda_frontier", float(value))
+        assert directory == str(RealPath("out") / run)
+
+
+def test_sweep_points_lists_the_base_configs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = write_manifest(tmp_path / "configs" / "sweep_lambda.yaml")
+    argv = [
+        "sweep-points",
+        "--manifest",
+        str(manifest),
+        "--root",
+        str(DEFAULT_CONFIG_PATH.parent.parent),
+        "--configs",
+    ]
+    assert main(argv) == 0
+    assert capsys.readouterr().out.strip() == "configs/base.yaml"
+
+
+def test_sweep_points_on_a_broken_manifest_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = tmp_path / "sweep.yaml"
+    bad.write_text("name: x\nlambdas: [0.1]\n", encoding="utf-8")
+    assert main(["sweep-points", "--manifest", str(bad)]) == 2
+    assert capsys.readouterr().err.startswith("error:")

@@ -577,9 +577,11 @@ def test_sweep_points_vary_only_lambda() -> None:
 
 
 def test_sweep_points_use_the_manifest_base_files() -> None:
+    """1.5B on the 12 GB card (decision B7, 2026-12-24), with the overlay that fits it."""
     spec = load_sweep(CONFIG_DIR / "sweep_lambda.yaml")
     points = sweep_points(spec, root=CONFIG_DIR.parent)
-    assert all(point.config.model.policy == "Qwen2.5-3B-Instruct" for point in points)
+    assert all(point.config.model.policy == "Qwen2.5-1.5B-Instruct" for point in points)
+    assert all(point.config.train.vllm_sleep_mode for point in points)
 
 
 def write_sweep(tmp_path: Path, **overrides: object) -> Path:

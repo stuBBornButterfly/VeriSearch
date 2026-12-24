@@ -33,6 +33,8 @@ data/smoke/
 # graph but not doc_ids.json beside it, nor a brute-force index's vectors.npy
 # (1.4 GB on the full corpus).
 data/index/
+# The nightly regression set and its reference stay on the Jenkins machine (decision B4).
+data/regression/
 indexes/
 checkpoints/
 outputs/
