@@ -185,6 +185,25 @@ def find_leakage(examples: Sequence[QAExample]) -> tuple[LeakageGroup, ...]:
     return tuple(groups)
 
 
+def leaked_test_ids(
+    examples: Sequence[QAExample], leakage: Sequence[LeakageGroup]
+) -> frozenset[str]:
+    """Test-split ids in a leakage group that also holds a training question.
+
+    Decided 2026-12-24 (B3): these are dropped from test, so no test question
+    was seen in training. `find_leakage` stays a report; this is the decision,
+    applied by `prepare-data`. A group with no training member is not a
+    training leak, and dev copies are kept: dev guides development and is
+    never a reported result.
+    """
+    split_of = {example.question_id: example.split for example in examples}
+    dropped: set[str] = set()
+    for group in leakage:
+        if any(split_of.get(qid) is Split.TRAIN for qid in group.question_ids):
+            dropped.update(qid for qid in group.question_ids if split_of.get(qid) is Split.TEST)
+    return frozenset(dropped)
+
+
 def subsample(
     examples: Sequence[QAExample],
     split: Split,

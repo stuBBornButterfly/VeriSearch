@@ -262,8 +262,9 @@ def test_a_gold_paragraph_missing_from_the_corpus_is_a_problem() -> None:
     assert prepared.manifest.questions_missing_evidence_sample == ("hotpotqa-h99",)
 
 
-def test_near_duplicate_questions_across_splits_are_reported_not_fixed() -> None:
-    """Two ids that hash into different splits, asking the same question."""
+def test_a_test_copy_of_a_training_question_is_dropped_and_listed() -> None:
+    """Two ids that hash into different splits, asking the same question.
+    Decided 2026-12-24 (B3): reported in leakage.json, and the test copy goes."""
     ids = [f"h{i}" for i in range(200)]
     first = next(i for i in ids if assign_split(f"hotpotqa-{i}", 42) is Split.TRAIN)
     second = next(i for i in ids if assign_split(f"hotpotqa-{i}", 42) is Split.TEST)
@@ -273,7 +274,9 @@ def test_near_duplicate_questions_across_splits_are_reported_not_fixed() -> None
 
     assert prepared.manifest.leakage_groups == 1
     assert len(prepared.leakage) == 1
-    assert len(prepared.examples) == 2  # reported, and nothing dropped
+    assert [e.question_id for e in prepared.examples] == [f"hotpotqa-{first}"]
+    assert prepared.manifest.leaked_test_dropped == (f"hotpotqa-{second}",)
+    assert "1 test copies of train questions dropped" in prepared.manifest.summary()
 
 
 def test_a_limited_build_says_so() -> None:

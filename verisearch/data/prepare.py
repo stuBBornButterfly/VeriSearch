@@ -23,10 +23,12 @@ that did not learn. Titles are still checked, as the cheaper diagnostic. A
 dataset whose examples carry no supporting facts is reported as *unmeasured*,
 never as covered.
 
-**Leakage is reported, not fixed.** `splits.find_leakage` says why: what to do
-about a near-duplicate that lands in two splits is a judgement call for the
-two owners, not a default buried in a pipeline. It is written to
-`leakage.json` and counted in the manifest.
+**Leakage is reported, and test copies of training questions are dropped.**
+`splits.find_leakage` reports every near-duplicate that lands in two splits,
+in `leakage.json`. What to do about them was a judgement call, decided on
+2026-12-24 (B3): a test question that also appears in train is dropped, so no
+test question was seen in training. The dropped ids are listed in the
+manifest.
 
 **What the corpus is.** The union of the context paragraphs of every dataset
 whose spec has a `context_key` - HotpotQA and 2WikiMultihopQA. The two
@@ -76,6 +78,7 @@ from verisearch.data.splits import (
     SplitFractions,
     SplitReport,
     find_leakage,
+    leaked_test_ids,
     make_splits,
     summarize,
 )
@@ -194,6 +197,8 @@ class Manifest(BaseModel):
     # all kept. See `CorpusBuild`.
     corpus_extra_versions: int = Field(ge=0)
     leakage_groups: int = Field(ge=0)
+    # Test ids dropped because a near-duplicate is in train (decision B3).
+    leaked_test_dropped: tuple[str, ...] = ()
     missing_titles: int = Field(ge=0)
     missing_titles_sample: tuple[str, ...]
     evidence_missing: int = Field(ge=0)
@@ -245,7 +250,10 @@ class Manifest(BaseModel):
             f"p95 {self.corpus.p95_chars}, {self.corpus_extra_versions} extra versions of a "
             f"title kept"
         )
-        lines.append(f"leakage     {self.leakage_groups} groups across splits (see leakage.json)")
+        lines.append(
+            f"leakage     {self.leakage_groups} groups across splits (see leakage.json), "
+            f"{len(self.leaked_test_dropped)} test copies of train questions dropped"
+        )
         lines.append(f"missing     {self.missing_titles} supporting titles not in the corpus")
         lines.append(
             f"evidence    {self.evidence_missing} gold sentences not in the corpus, "
@@ -457,6 +465,11 @@ def assemble(
         raise DataError(f"a dataset is listed twice: {names}")
 
     examples = make_splits([e for part in parts for e in part.examples], seed, fractions)
+    # Before anything is counted, so split sizes and coverage describe the
+    # examples that are actually written.
+    leakage = find_leakage(examples)
+    dropped = leaked_test_ids(examples, leakage)
+    examples = tuple(e for e in examples if e.question_id not in dropped)
     corpus = merge_corpora([part.corpus for part in parts if part.corpus is not None])
     if not corpus.docs:
         raise DataError(
@@ -493,7 +506,6 @@ def assemble(
             )
         )
 
-    leakage = find_leakage(examples)
     missing_sorted = tuple(sorted(set(missing_all)))
     manifest = Manifest(
         built_at=built_at or datetime.now(UTC).isoformat(timespec="seconds"),
@@ -506,6 +518,7 @@ def assemble(
         corpus=summarize_corpus(corpus.docs),
         corpus_extra_versions=corpus.n_extra_versions,
         leakage_groups=len(leakage),
+        leaked_test_dropped=tuple(sorted(dropped)),
         missing_titles=len(missing_sorted),
         missing_titles_sample=missing_sorted[:_MISSING_SAMPLE],
         evidence_missing=len(evidence_gone),
