@@ -358,7 +358,8 @@ def test_one_policy_is_safe_across_threads() -> None:
 
     def answer_for(body: dict[str, object]) -> bytes:
         prompt = str(body["prompt"])
-        marker = prompt[prompt.index("[") + 1 : prompt.index("]")]
+        # The last bracket pair: the prompt's worked example has its own "[1]".
+        marker = prompt[prompt.rindex("[") + 1 : prompt.rindex("]")]
         return completion(f"<answer>{marker}</answer>")
 
     transport = ScriptedTransport(answer_for)

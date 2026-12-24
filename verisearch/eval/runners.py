@@ -26,7 +26,12 @@ from typing import TYPE_CHECKING
 
 from verisearch.env.episode import EpisodeConfig, Policy, run_episode
 from verisearch.env.parser import Action, parse_turn
-from verisearch.env.protocol import check_stop_sequences, render_info, render_injection
+from verisearch.env.protocol import (
+    ANSWER_FORMAT,
+    check_stop_sequences,
+    render_info,
+    render_injection,
+)
 from verisearch.eval.baselines import BaselineKind, EvalError
 from verisearch.eval.policy import question_from
 from verisearch.types import Termination, Trajectory, Turn, TurnKind
@@ -36,27 +41,49 @@ if TYPE_CHECKING:
     from verisearch.eval.harness import EpisodeRunner
     from verisearch.types import Retriever
 
-# The episode prompt (`env/protocol.py`), with search taken out. Kept as close to
-# it as the baseline allows, so a difference in the results is the system's,
-# not the wording's.
-NO_RETRIEVAL_INSTRUCTIONS = """\
-Answer the question from what you know.
+# The episode prompt (`env/protocol.py`) with search taken out, and the same
+# answer-format lines. Each baseline's prompt was chosen the way the episode's
+# was: on the same 300 dev questions, base model, greedy, 2026-12-25, between
+# the format lines alone and the format lines plus a worked example, keeping
+# whichever scored higher for that system. A weak prompt makes a weak baseline,
+# and the claim is only as strong as the baseline it beats.
+#
+# - No retrieval: the first version answered 257 of 300, F1 0.123; format lines
+#   alone 0.182; with the worked example 0.227, so it has the example.
+# - Vanilla RAG: the first version put its answer in tags only 128 times in
+#   300, F1 0.132; format lines alone 0.306; with the example 0.236, so it does
+#   not have one.
+_ONE_TURN_FORMAT = (
+    "You may reason inside <think></think>, then give your answer inside <answer></answer>.\n"
+    + ANSWER_FORMAT
+)
 
-You may reason inside <think></think>, then give your answer inside <answer></answer>.
-Keep the answer short - just the fact asked for.
+NO_RETRIEVAL_INSTRUCTIONS = (
+    "Answer the question from what you know.\n\n"
+    + _ONE_TURN_FORMAT
+    + """
+
+Example:
+
+Question: In which country was the director of the film Amélie born?
+<think>Amélie was directed by Jean-Pierre Jeunet, who was born in France.</think>
+<answer>France</answer>
+
+Now your question.
 
 Question: {question}"""
+)
 
-VANILLA_RAG_INSTRUCTIONS = """\
-Answer the question using the retrieved passages below.
-
-You may reason inside <think></think>, then give your answer inside <answer></answer>.
-Keep the answer short - just the fact asked for.
+VANILLA_RAG_INSTRUCTIONS = (
+    "Answer the question using the retrieved passages below.\n\n"
+    + _ONE_TURN_FORMAT
+    + """
 
 Question: {question}
 
 Retrieved passages:
 {info}"""
+)
 
 
 class LoopRunner:

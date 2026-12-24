@@ -22,6 +22,7 @@ from verisearch.config import PromptFormat
 from verisearch.types import Passage
 
 __all__ = [
+    "ANSWER_FORMAT",
     "INSTRUCTIONS",
     "NO_RESULTS",
     "POLICY_TAGS",
@@ -74,7 +75,24 @@ STOP_SEQUENCES: tuple[str, ...] = (Tag.SEARCH.close,)
 #: `<info></info>` block is easy to misread as "no search happened".
 NO_RESULTS = "No passages matched that query."
 
-INSTRUCTIONS = """\
+#: How the answer is to look. Shared with the one-turn baselines
+#: (`eval/runners.py`), so every system is asked for the same thing.
+ANSWER_FORMAT = """\
+The answer is only the fact asked for - a name, a date, a number or a short phrase -
+not a sentence. For example: <answer>Paris</answer>"""
+
+#: The opening prompt of every episode: prompted iterative RAG, SFT and GRPO.
+#:
+#: Chosen on 300 dev questions (150 HotpotQA, 150 2WikiMultihopQA, none from the
+#: regression set), base model, greedy, 2026-12-25; test was never looked at.
+#: The first version ("Keep the answer short - just the fact asked for", no
+#: example) scored F1 0.100, EM 0.027: the model answered in sentences, 13.9
+#: words on average. The answer-format lines and one worked episode took it to
+#: F1 0.257, EM 0.213, 2.5 words. A line telling it to search one fact at a
+#: time made it worse (0.202), so it is not here. `writeup/report.md` section 3
+#: has every variant tried. The example is not a question from any split.
+INSTRUCTIONS = (
+    """\
 Answer the question using evidence you retrieve.
 
 Work in turns. In each turn you may reason inside <think></think>, then do exactly one of:
@@ -85,9 +103,29 @@ Work in turns. In each turn you may reason inside <think></think>, then do exact
 Retrieved passages come back to you inside <info></info>. Never write <info> yourself.
 You may search at most {search_budget} times, and each search returns {top_k} passages.
 Search only while the passages you have do not answer the question; answer as soon as they do.
-Keep the answer short - just the fact asked for.
+"""
+    + ANSWER_FORMAT
+    + """
+
+Example:
+
+Question: In which country was the director of the film Amélie born?
+<think>First I need the director of Amélie.</think>
+<search>Amélie film director</search>
+<info>
+[1] Amélie: Amélie is a 2001 French romantic comedy film directed by Jean-Pierre Jeunet.
+</info>
+<think>The director is Jean-Pierre Jeunet. Now I need where he was born.</think>
+<search>Jean-Pierre Jeunet born</search>
+<info>
+[1] Jean-Pierre Jeunet: Jean-Pierre Jeunet (born 3 September 1953) is a French film director, born in Roanne, France.
+</info>
+<answer>France</answer>
+
+Now your question.
 
 Question: {question}"""
+)
 
 
 class ProtocolError(Exception):

@@ -208,6 +208,55 @@ same harness under the same context.
 what those baselines *are*, not settings, and `resolved_search_budget` will not
 let a config change them.
 
+### How each prompt was chosen
+
+The claim is only as strong as the prompt it beats, so each system's prompt was
+chosen before any training run, on dev, by the same rule: 300 dev questions
+(150 HotpotQA, 150 2WikiMultihopQA, seed 7, none from the regression set), the
+base model, greedy decoding, the live index. Each system kept its
+highest-scoring prompt. Scripts: `checkpoints/logs/prompt-selection/`.
+
+The episode prompt (`env/protocol.py`) is the one prompted iterative RAG, SFT
+and GRPO all start from:
+
+| Episode prompt variant | F1 | EM | answer words | answered | searches |
+|---|---|---|---|---|---|
+| first version: "Keep the answer short - just the fact asked for" | 0.100 | 0.027 | 13.9 | 278 | 1.34 |
+| answer-format lines: "a name, a date, a number or a short phrase - not a sentence", with `<answer>Paris</answer>` | 0.135 | 0.063 | 12.5 | 291 | 1.36 |
+| format lines + "you must end with this" | 0.132 | 0.067 | 12.5 | 288 | 1.43 |
+| format lines + "search for one fact at a time" | 0.148 | 0.093 | 9.2 | 285 | 1.44 |
+| the line above + the example inside the action list | 0.149 | 0.110 | 7.1 | 283 | 1.55 |
+| format lines + "one fact at a time" + a worked two-search episode | 0.202 | 0.150 | 2.4 | 298 | 1.33 |
+| first version + the worked episode | 0.207 | 0.163 | 3.8 | 293 | 1.39 |
+| **format lines + the worked episode (chosen)** | **0.257** | **0.213** | 2.5 | 295 | 1.35 |
+
+The one-turn baselines share the format lines; each tried them with and without
+a worked example of its own:
+
+| Baseline | first version | format lines | format lines + example |
+|---|---|---|---|
+| `no_retrieval` | 0.123 (257 answered) | 0.182 (300) | **0.227 (299), chosen** |
+| `vanilla_rag` | 0.132 (128 answered) | **0.306 (297), chosen** | 0.236 (300) |
+
+F1 on the 300 questions; the bold row or cell is the prompt every reported run
+uses. The worked example is a question about the film *Amélie*, which is not in
+any split; the only test questions that name Amélie or Jean-Pierre Jeunet ask
+about other things.
+
+**How the problem was found, and one look at test.** The first test-set run of
+`vanilla_rag` (2026-12-25) ended 57% of its episodes with no answer. The model
+wrote the right fact as a sentence, without `<answer>` tags. While diagnosing
+that, four vanilla RAG wordings were run on 200 test questions to see the tag
+rate. None of those wordings is the one chosen, and the choice above was made
+on dev alone. All the earlier test-set baseline runs were discarded and rerun
+with the chosen prompts.
+
+**What it says before any training.** At 1.5B, the prompted search loop (0.257)
+scores below retrieving once on the raw question (0.306). Multi-turn search is
+something this model has to learn, not something a prompt gets out of it. That
+is the gap RL is meant to close, and success criterion 1 asks the trained
+policy to beat `vanilla_rag` as well as `prompted_iterative`.
+
 ---
 
 ## 4. Main results, in distribution

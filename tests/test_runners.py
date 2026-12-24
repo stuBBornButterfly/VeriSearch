@@ -11,6 +11,7 @@ import pytest
 
 from verisearch.data.datasets import Distribution, QAExample, Split
 from verisearch.env.episode import EpisodeConfig, Generation
+from verisearch.env.protocol import ANSWER_FORMAT, render_prompt
 from verisearch.eval.baselines import BaselineKind, context_for
 from verisearch.eval.harness import evaluate
 from verisearch.eval.runners import (
@@ -125,6 +126,27 @@ def test_vanilla_rag_retrieves_once_on_the_raw_question_and_shows_the_passages()
     (prompt,) = policy.prompts
     assert all(passage.text in prompt for passage in passages)
     assert trajectory.answer == "Ada Lovelace"
+
+
+def test_every_system_is_asked_for_the_same_answer_format() -> None:
+    """A baseline asked for "something short" and a policy asked for "a name, a
+    date or a number" are not answering the same question."""
+    no_retrieval = ScriptedPolicy("<answer>Ada Lovelace</answer>")
+    NoRetrievalRunner(no_retrieval, CONFIG).run(example())
+    vanilla = ScriptedPolicy("<answer>Ada Lovelace</answer>")
+    VanillaRagRunner(vanilla, FakeRetriever(), CONFIG).run(example())
+    loop = render_prompt(example().question, search_budget=4, top_k=2)
+
+    for prompt in (*no_retrieval.prompts, *vanilla.prompts, loop):
+        assert ANSWER_FORMAT in prompt
+
+
+def test_the_real_question_is_the_last_one_in_the_no_retrieval_prompt() -> None:
+    policy = ScriptedPolicy("<answer>Ada Lovelace</answer>")
+    NoRetrievalRunner(policy, CONFIG).run(example())
+
+    (prompt,) = policy.prompts
+    assert prompt.endswith("Question: Who wrote the notes on the Analytical Engine?")
 
 
 def test_vanilla_rag_records_its_retrieval_as_the_loop_would() -> None:
