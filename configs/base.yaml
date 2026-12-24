@@ -88,7 +88,13 @@ reward:
 train:
   group_size: 8
   kl_beta: 0.04
-  learning_rate: 1.0e-6
+  # For the LoRA adapter, not the full model. LoRA typically wants about ten
+  # times a full fine-tune's rate. At 1e-6 the 150-step overfit run never moved:
+  # KL from the reference stayed at ~0.0012 for all 150 steps, and reward stayed
+  # flat. At 1e-5, with chat-format prompts, reward rose from 0.17 to 0.41-0.53
+  # (15-step windows), and KL rose from 0.003 to 0.05-0.14. See
+  # writeup/failure_cases.md case 7.
+  learning_rate: 1.0e-5
   max_steps: 1000
   # vLLM beside the trainer on one GPU. These fit a 16 GB card; a 12 GB card
   # needs configs/gpu_12gb.yaml on top.
