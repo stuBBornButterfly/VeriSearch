@@ -192,3 +192,17 @@ def test_a_baseline_runs_through_the_harness() -> None:
     assert run.report.searches_per_question.point == 1.0
     assert run.results[0].exact_match == 1.0
     assert run.results[0].n_searches == 1
+
+
+@pytest.mark.parametrize("kind", [BaselineKind.NO_RETRIEVAL, BaselineKind.VANILLA_RAG])
+def test_the_one_turn_baselines_get_the_configured_prompt_format(kind: BaselineKind) -> None:
+    from verisearch.config import PromptFormat
+
+    chat = CONFIG.model_copy(
+        update={"prompt_format": PromptFormat.CHATML, "system_prompt": "Be brief."}
+    )
+    policy = ScriptedPolicy("<answer>Ada Lovelace</answer>")
+    runner_for(kind, policy, FakeRetriever(), chat).run(example())
+    (prompt,) = policy.prompts
+    assert prompt.startswith("<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n")
+    assert prompt.endswith("<|im_end|>\n<|im_start|>assistant\n")

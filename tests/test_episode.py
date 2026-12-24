@@ -11,7 +11,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from verisearch.config import load_config
+from verisearch.config import PromptFormat, load_config
 from verisearch.env.episode import (
     EpisodeConfig,
     EpisodeError,
@@ -20,7 +20,7 @@ from verisearch.env.episode import (
     run_episode,
     run_token_episode,
 )
-from verisearch.env.protocol import NO_RESULTS, ProtocolError, render_prompt
+from verisearch.env.protocol import NO_RESULTS, ProtocolError, format_prompt, render_prompt
 from verisearch.testing import FakeRetriever
 from verisearch.types import ParseFailure, Passage, Termination, TurnKind
 
@@ -523,3 +523,34 @@ def test_a_served_question_may_have_no_gold_answers() -> None:
 
     assert traj.gold_answers == ()
     assert traj.termination is Termination.ANSWERED
+
+
+# ---------------------------------------------------------------------------
+# The prompt format reaches the policy (base.yaml, model.prompt_format)
+# ---------------------------------------------------------------------------
+
+
+def test_the_episode_config_takes_the_prompt_format_from_the_model_section() -> None:
+    loaded = load_config()
+    episode = EpisodeConfig.from_config(loaded)
+    assert episode.prompt_format is loaded.model.prompt_format
+    assert episode.system_prompt == loaded.model.system_prompt
+
+
+def test_the_opening_prompt_is_the_episode_prompt_in_the_configured_format(
+    fake_retriever: FakeRetriever,
+) -> None:
+    chat = config().model_copy(
+        update={"prompt_format": PromptFormat.CHATML, "system_prompt": "Be brief."}
+    )
+    instructions = render_prompt(QUESTION.question, search_budget=2, top_k=2)
+    assert chat.opening_prompt(QUESTION.question) == format_prompt(
+        instructions, prompt_format=PromptFormat.CHATML, system_prompt="Be brief."
+    )
+    assert config().opening_prompt(QUESTION.question) == instructions
+
+    tokenizer = CharTokenizer()
+    policy = ScriptedTokenPolicy("<answer>Ada</answer>")
+    episode = run_token_episode(QUESTION, policy, fake_retriever, chat, tokenizer=tokenizer)
+    assert tokenizer.calls[0] == chat.opening_prompt(QUESTION.question)
+    assert episode.prompt_ids == tuple(ord(c) for c in chat.opening_prompt(QUESTION.question))

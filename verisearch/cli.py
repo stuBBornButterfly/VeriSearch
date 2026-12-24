@@ -749,6 +749,13 @@ def _checkpoint_lambda(kind: BaselineKind, checkpoint: str | None, config: Confi
         raise EvalError(
             f"{path} is an adapter for {trained.model.policy_repo}, not {config.model.policy_repo}"
         )
+    trained_prompt = (trained.model.prompt_format, trained.model.system_prompt)
+    if trained_prompt != (config.model.prompt_format, config.model.system_prompt):
+        raise EvalError(
+            f"{path} trained on {trained.model.prompt_format.value} prompts, this eval would "
+            f"hand it {config.model.prompt_format.value} ones (or another system prompt); "
+            "a policy is measured on the input it learned from"
+        )
     return trained.reward.lambda_retrieval_cost if kind is BaselineKind.TRAINED else None
 
 

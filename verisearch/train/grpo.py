@@ -44,7 +44,7 @@ from pydantic import BaseModel, ConfigDict
 
 from verisearch.config import Config, load_config
 from verisearch.env.episode import EpisodeConfig, Question
-from verisearch.env.protocol import check_stop_sequences, render_prompt
+from verisearch.env.protocol import check_stop_sequences
 from verisearch.faithfulness.nli import NliFaithfulnessScorer, NliSpec, TransformersNliScorer
 from verisearch.rewards.compose import RewardSpec, compose_reward
 from verisearch.rewards.faithfulness import score_from
@@ -453,13 +453,10 @@ def index_prompts(questions: Sequence[Question], config: Config) -> dict[str, Qu
     would be scored against the other's answers - so they are refused here.
     Exact duplicates are harmless and kept once.
     """
+    episode = EpisodeConfig.from_config(config)
     by_prompt: dict[str, Question] = {}
     for question in questions:
-        prompt = render_prompt(
-            question.question,
-            search_budget=config.env.search_budget,
-            top_k=config.retrieval.top_k,
-        )
+        prompt = episode.opening_prompt(question.question)
         seen = by_prompt.get(prompt)
         if seen is not None and set(seen.gold_answers) != set(question.gold_answers):
             msg = (
@@ -492,17 +489,9 @@ def _dataset(  # pragma: no cover - needs the [train] extra
     questions: Sequence[Question], config: Config
 ) -> object:
     datasets = _module("datasets")
+    episode = EpisodeConfig.from_config(config)
     return datasets.Dataset.from_dict(
-        {
-            "prompt": [
-                render_prompt(
-                    question.question,
-                    search_budget=config.env.search_budget,
-                    top_k=config.retrieval.top_k,
-                )
-                for question in questions
-            ]
-        }
+        {"prompt": [episode.opening_prompt(question.question) for question in questions]}
     )
 
 

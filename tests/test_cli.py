@@ -1727,6 +1727,30 @@ def test_eval_run_refuses_a_checkpoint_trained_with_another_search_budget(
     assert "trained with search_budget=2" in capsys.readouterr().err
 
 
+def test_eval_run_refuses_a_checkpoint_trained_on_another_prompt_format(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A run written before model.prompt_format existed reads as raw, which is
+    what it trained on; base.yaml's eval is chatml."""
+    from verisearch.config import PromptFormat
+    from verisearch.train.grpo import RESOLVED_CONFIG_FILENAME
+
+    config = load_config()
+    raw = config.model_copy(
+        update={
+            "model": config.model.model_copy(
+                update={"prompt_format": PromptFormat.RAW, "system_prompt": None}
+            )
+        }
+    )
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / RESOLVED_CONFIG_FILENAME).write_text(raw.model_dump_json(), "utf-8")
+    argv = eval_run_argv(tmp_path, "trained", "--checkpoint", str(checkpoint), "--model", "a")
+    assert main(["--plan", *argv]) == 2
+    assert "trained on raw prompts" in capsys.readouterr().err
+
+
 def test_eval_run_refuses_an_adapter_for_another_base_model(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

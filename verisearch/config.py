@@ -71,6 +71,13 @@ class Dtype(StrEnum):
     FLOAT32 = "float32"
 
 
+class PromptFormat(StrEnum):
+    """How an episode's opening prompt reaches the policy. `env/protocol.py`."""
+
+    RAW = "raw"
+    CHATML = "chatml"
+
+
 class IndexType(StrEnum):
     HNSW = "hnsw"
     FLAT = "flat"
@@ -89,6 +96,13 @@ class ModelConfig(BaseModel):
     policy_repo: str
     dtype: Dtype = Dtype.BFLOAT16
     load_in_4bit: bool = False
+    # Raw is the default only so that a run directory written before this field
+    # existed (every run before 2026-12-25) still reads as what it trained on.
+    # base.yaml sets chatml, and says why.
+    prompt_format: PromptFormat = PromptFormat.RAW
+    # The system turn under chatml. Raw has no system turn, so one set there is
+    # refused rather than silently dropped.
+    system_prompt: str | None = None
 
     @model_validator(mode="after")
     def _check_dtype_against_quantisation(self) -> Self:
@@ -96,6 +110,12 @@ class ModelConfig(BaseModel):
         # configuration nobody wants and signals a copy-paste error.
         if self.load_in_4bit and self.dtype is Dtype.FLOAT32:
             raise ValueError("load_in_4bit with dtype float32 is not a meaningful combination")
+        return self
+
+    @model_validator(mode="after")
+    def _check_system_prompt_has_a_turn(self) -> Self:
+        if self.prompt_format is PromptFormat.RAW and self.system_prompt is not None:
+            raise ValueError("system_prompt needs prompt_format: chatml; raw has no system turn")
         return self
 
 

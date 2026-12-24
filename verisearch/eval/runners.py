@@ -80,7 +80,9 @@ class NoRetrievalRunner:
         self._config = config
 
     def run(self, example: QAExample) -> Trajectory:
-        prompt = NO_RETRIEVAL_INSTRUCTIONS.format(question=example.question.strip())
+        prompt = self._config.wrap(
+            NO_RETRIEVAL_INSTRUCTIONS.format(question=example.question.strip())
+        )
         return _one_turn(example, prompt, self._policy, self._config, before=())
 
 
@@ -96,7 +98,9 @@ class VanillaRagRunner:
     def run(self, example: QAExample) -> Trajectory:
         question = example.question.strip()
         passages = tuple(self._retriever.search(question, self._config.top_k))
-        prompt = VANILLA_RAG_INSTRUCTIONS.format(question=question, info=render_info(passages))
+        prompt = self._config.wrap(
+            VANILLA_RAG_INSTRUCTIONS.format(question=question, info=render_info(passages))
+        )
         # The retrieval the system made, as the loop records one: a SEARCH turn
         # with the query, and the INFO turn that carried the passages.
         retrieval = (

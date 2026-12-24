@@ -20,6 +20,7 @@ from typing import Protocol
 import pytest
 
 from verisearch.env.episode import EpisodeConfig, Question
+from verisearch.env.protocol import render_prompt
 from verisearch.testing import FakeRetriever
 from verisearch.train.rollout import RolloutPayload, VllmTurnPolicy, rollout_group
 from verisearch.types import Termination
@@ -146,3 +147,21 @@ def test_the_stop_token_is_kept_whole_and_the_overshoot_is_cut(
     assert tokenizer.decode(search.token_ids).endswith("</search>\n")
     assert "forged" not in tokenizer.decode(generator.calls[1])
     assert "forged" not in tokenizer.decode(payload.completion_ids)
+
+
+def test_the_chat_format_is_what_qwens_own_template_builds(tokenizer: _Tokenizer) -> None:
+    """base.yaml's prompt format, against `apply_chat_template` itself."""
+    from verisearch.config import load_config
+
+    episode = EpisodeConfig.from_config(load_config())
+    instructions = render_prompt(
+        QUESTION.question, search_budget=episode.search_budget, top_k=episode.top_k
+    )
+    expected = tokenizer.apply_chat_template(  # type: ignore[attr-defined]
+        [{"role": "user", "content": instructions}], add_generation_prompt=True, tokenize=False
+    )
+    assert episode.opening_prompt(QUESTION.question) == expected
+    # Each marker is one special token, so the prompt encodes as the template does.
+    ids = tokenizer.encode(expected)
+    assert ids[0] == tokenizer.convert_tokens_to_ids("<|im_start|>")  # type: ignore[attr-defined]
+    assert tokenizer.decode(ids) == expected

@@ -909,6 +909,18 @@ def test_an_exact_duplicate_is_kept_once() -> None:
     assert [q.question_id for q in by_prompt.values()] == ["a"]
 
 
+def test_the_prompt_index_is_keyed_on_the_prompt_the_episode_builds() -> None:
+    """TRL hands rollout_func the dataset's prompts; the episode encodes its
+    own. Both come from EpisodeConfig.opening_prompt, so they are one string."""
+    from verisearch.env.episode import EpisodeConfig
+
+    config = load_config()
+    question = Question(question_id="a", question="Who wrote it?", gold_answers=("Ada",))
+    (prompt,) = index_prompts([question], config)
+    assert prompt == EpisodeConfig.from_config(config).opening_prompt("Who wrote it?")
+    assert prompt.startswith("<|im_start|>system\n")
+
+
 # ---------------------------------------------------------------------------
 # The run directory describes itself (#34)
 # ---------------------------------------------------------------------------

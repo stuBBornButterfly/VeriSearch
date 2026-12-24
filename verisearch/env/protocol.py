@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from enum import StrEnum
 
+from verisearch.config import PromptFormat
 from verisearch.types import Passage
 
 __all__ = [
@@ -28,6 +29,7 @@ __all__ = [
     "ProtocolError",
     "Tag",
     "check_stop_sequences",
+    "format_prompt",
     "render_info",
     "render_injection",
     "render_prompt",
@@ -103,6 +105,41 @@ def render_prompt(question: str, *, search_budget: int, top_k: int) -> str:
         msg = "question is empty; an episode needs something to answer"
         raise ProtocolError(msg)
     return INSTRUCTIONS.format(question=question.strip(), search_budget=search_budget, top_k=top_k)
+
+
+#: ChatML's turn markers. Each is one special token in Qwen2.5's vocabulary.
+CHATML_START = "<|im_start|>"
+CHATML_END = "<|im_end|>"
+
+
+def format_prompt(
+    text: str, *, prompt_format: PromptFormat, system_prompt: str | None = None
+) -> str:
+    """`text` as the policy receives it.
+
+    Raw passes it through. ChatML makes it one user turn and opens the
+    assistant's - with Qwen2.5-Instruct's default system prompt, character for
+    character what `tokenizer.apply_chat_template(..., add_generation_prompt=True)`
+    builds (`tests/test_token_context_qwen.py` checks it against the real
+    tokenizer). The episode then runs inside that one assistant turn: searches,
+    the injected `<info>` blocks and the answer, which the model ends with
+    `<|im_end|>`, its EOS.
+
+    Text that already holds a turn marker is refused under ChatML: a served
+    question carrying `<|im_end|>` could otherwise close the user turn early and
+    write a turn of its own.
+    """
+    if prompt_format is PromptFormat.RAW:
+        if system_prompt is not None:
+            msg = "a system prompt needs a chat format; raw text has no system turn"
+            raise ProtocolError(msg)
+        return text
+    for part in (text, system_prompt or ""):
+        if CHATML_START in part or CHATML_END in part:
+            msg = "the prompt holds a ChatML turn marker, which would break the turn structure"
+            raise ProtocolError(msg)
+    system = "" if system_prompt is None else f"{CHATML_START}system\n{system_prompt}{CHATML_END}\n"
+    return f"{system}{CHATML_START}user\n{text}{CHATML_END}\n{CHATML_START}assistant\n"
 
 
 def render_info(passages: Sequence[Passage]) -> str:
