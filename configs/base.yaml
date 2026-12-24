@@ -15,9 +15,10 @@ model:
   # (tests/test_token_context_qwen.py). The episode runs inside that assistant
   # turn and the model ends it with <|im_end|>, its EOS. Until 2026-12-25 the
   # prompt went in as raw text, which is not the input the Instruct model was
-  # tuned on: on dev100 it closed an answer in <answer> tags 7 times in 100 and
-  # rambled on past its answer instead of ending the turn, and 75% of the
-  # overfit run's rollouts never answered at all.
+  # tuned on. Base model, prompted iterative RAG, dev100 (results/raw/dev100):
+  #   raw:    F1 0.010, answered 7 of 100, no answer 40%, empty retrieval 33%
+  #   chatml: F1 0.107, answered 89 of 100, no answer 4%, empty retrieval 5%
+  # and 75% of the raw overfit run's rollouts never answered at all.
   prompt_format: chatml
   system_prompt: You are Qwen, created by Alibaba Cloud. You are a helpful assistant.
 
