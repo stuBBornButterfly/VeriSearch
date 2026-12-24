@@ -68,6 +68,9 @@ if TYPE_CHECKING:
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
+# The terminations that mean "ran out before answering": section 9's turn limit.
+_RAN_OUT = frozenset({Termination.MAX_TURNS, Termination.SEARCH_BUDGET_EXHAUSTED})
+
 
 class EpisodeRunner(Protocol):
     """Turns one example into one trajectory.
@@ -225,7 +228,12 @@ def score_example(
         failure=classify_failure(
             exact_match_score=score.exact_match,
             has_answer=trajectory.answer is not None,
-            hit_turn_limit=trajectory.termination is Termination.MAX_TURNS,
+            # Decided 2026-12-24 (A11): out of searches counts as the turn limit.
+            # Every turn that does not end an episode is a search, so with
+            # search_budget below max_turns the budget always runs out first and
+            # MAX_TURNS alone would leave section 9's bucket empty. The
+            # trajectory's `termination` still says which one it was.
+            hit_turn_limit=trajectory.termination in _RAN_OUT,
             retrieved_count=len(passages),
         ),
         precision_at_k=precision_at_k(titles, example.supporting_titles) if titles else None,

@@ -361,15 +361,22 @@ def classify_failure(
     answer is reported as correct even if retrieval was empty - that case is
     real (the model answered from parametric memory) and section 6 lists it as a
     reward hack to watch, so it must not be hidden inside a failure bucket.
+
+    Running out comes before "no answer" for the same reason: hitting the limit
+    is why there is no answer. Checked the other way round, as it was, an
+    episode that ran out never answered and so always landed in NO_ANSWER, and
+    the turn-limit bucket was empty by construction. NO_ANSWER is what is left:
+    an episode that stopped without answering for another reason, a parse
+    error.
     """
     if exact_match_score > 0.0:
         return FailureReason.CORRECT
     if retrieved_count == 0:
         return FailureReason.EMPTY_RETRIEVAL
-    if not has_answer:
-        return FailureReason.NO_ANSWER
     if hit_turn_limit:
         return FailureReason.TURN_LIMIT
+    if not has_answer:
+        return FailureReason.NO_ANSWER
     return FailureReason.WRONG_ANSWER
 
 
