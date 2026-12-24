@@ -134,12 +134,20 @@ class RetrievalConfig(BaseModel):
 
 
 class FaithfulnessConfig(BaseModel):
-    """Offline NLI scorer. PROJECT.md section 5: never in the training hot loop."""
+    """The NLI scorer behind the faithfulness term.
+
+    PROJECT.md section 5 keeps it out of the hot loop, and it is: it scores each
+    finished rollout once, in the reward function, after generation. Decided
+    2026-12-24 (finding B on #31): it is part of the training reward, on the CPU,
+    so the GPU stays with vLLM and the trainer.
+    """
 
     model_config = _SECTION
 
     nli_model: str
     entailment_threshold: float = Field(ge=0.0, le=1.0)
+    # "cpu", or "cuda" to share the card. Changes the speed, not the verdicts.
+    device: str = Field(default="cpu", min_length=1)
 
 
 class EnvConfig(BaseModel):

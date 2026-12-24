@@ -45,6 +45,7 @@ from pydantic import BaseModel, ConfigDict
 from verisearch.config import Config, load_config
 from verisearch.env.episode import EpisodeConfig, Question
 from verisearch.env.protocol import check_stop_sequences, render_prompt
+from verisearch.faithfulness.nli import NliFaithfulnessScorer, NliSpec, TransformersNliScorer
 from verisearch.rewards.compose import RewardSpec, compose_reward
 from verisearch.rewards.faithfulness import score_from
 from verisearch.train.rollout import (
@@ -283,6 +284,21 @@ def rewards_for_trajectories(
         ).total
         for traj in trajectories
     ]
+
+
+def faithfulness_scorer(config: Config) -> FaithfulnessScorer:
+    """The scorer the reward calls on every answered rollout (finding B).
+
+    Built from `config.faithfulness`, so the model, threshold and device a run
+    trained with are in its resolved config. Nothing loads until the first
+    rollout is scored.
+    """
+    spec = NliSpec(
+        model_name=config.faithfulness.nli_model,
+        entailment_threshold=config.faithfulness.entailment_threshold,
+        device=config.faithfulness.device,
+    )
+    return NliFaithfulnessScorer(TransformersNliScorer(spec))
 
 
 def run_training(  # pragma: no cover - needs the [train] extra and a GPU
@@ -600,9 +616,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"vllm memory  {config.train.vllm_gpu_memory_utilization:g} of the GPU, sleep {sleep}")
     print(f"lambda       {config.reward.lambda_retrieval_cost}")
     print(f"retriever    {type(retriever).__name__}")
-    # Finding B on #31 is open until both owners pick an option; until then the
-    # run says so, so no reader mistakes a 0.0 faithfulness term for a measured one.
-    print("faithfulness off - not scored during training (finding B on #31)")
+    # Finding B, decided 2026-12-24: faithfulness is in the reward. The smoke
+    # run leaves it out to stay a quick wiring check, and says so, so nobody
+    # mistakes its 0.0 faithfulness term for a measured one.
+    scorer = None if args.smoke else faithfulness_scorer(config)
+    if scorer is None:
+        print("faithfulness off - the smoke run checks wiring, not the reward")
+    else:
+        faith = config.faithfulness
+        print(f"faithfulness on - {faith.nli_model} on {faith.device}, in the reward")
     print(f"output       {args.out}")
     if args.plan:
         print("--plan given, stopping before the trainer")
@@ -615,6 +637,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         retriever,
         output_dir=Path(args.out),
         max_steps=max_steps,
+        scorer=scorer,
     )
     print(f"final loss   {summary.final_loss}")
     print(f"mean reward  {summary.mean_reward}")

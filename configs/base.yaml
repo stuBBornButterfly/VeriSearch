@@ -35,6 +35,8 @@ faithfulness:
   # Exact checkpoint not fixed yet - decide at P2, then pin here.
   nli_model: MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli
   entailment_threshold: 0.5
+  # Training scores in the reward function on the CPU (finding B, 2026-12-24).
+  device: cpu
 
 env:
   search_budget: 4

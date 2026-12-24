@@ -23,6 +23,7 @@ import pytest
 from verisearch.config import Config, PenaltyConfig, RewardConfig, load_config
 from verisearch.env.episode import EpisodeConfig, Generation, Question, TokenEpisode
 from verisearch.env.protocol import render_prompt
+from verisearch.faithfulness.nli import NliFaithfulnessScorer
 from verisearch.rewards.compose import RewardSpec, compose_reward
 from verisearch.testing import (
     DEFAULT_CORPUS,
@@ -934,8 +935,11 @@ def _fake_training(
         *,
         output_dir: Path,
         max_steps: int,
+        scorer: object = None,
     ) -> TrainSummary:
         assert questions
+        # Every caller of this fake is a smoke run, which leaves faithfulness out.
+        assert scorer is None
         # Written before the trainer starts, so a run that dies still says
         # what it was.
         assert (output_dir / RESOLVED_CONFIG_FILENAME).is_file()
@@ -993,7 +997,7 @@ def test_a_real_run_reads_the_question_set_and_the_service(
     assert code == 0
     assert "questions    10" in out
     assert "retriever    HttpRetriever" in out
-    assert "faithfulness off" in out
+    assert "faithfulness on - MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli on cpu" in out
     assert f"config       {load_config().fingerprint}" in out
 
 
@@ -1002,9 +1006,23 @@ def test_a_real_run_reads_the_question_set_and_the_service(
 # ---------------------------------------------------------------------------
 
 
+def test_the_scorer_is_built_from_the_faithfulness_config() -> None:
+    """Finding B, decided 2026-12-24: a real run scores in the reward, with the
+    model, threshold and device its resolved config records."""
+    config = load_config().model_copy(
+        update={"faithfulness": load_config().faithfulness.model_copy(update={"device": "cuda"})}
+    )
+    scorer = grpo.faithfulness_scorer(config)
+    assert isinstance(scorer, NliFaithfulnessScorer)
+    spec = scorer._checker.spec  # type: ignore[attr-defined]
+    assert spec.model_name == config.faithfulness.nli_model
+    assert spec.entailment_threshold == config.faithfulness.entailment_threshold
+    assert spec.device == "cuda"
+
+
 def test_without_a_scorer_faithfulness_contributes_nothing() -> None:
-    """Finding B as it stands: the term is 0.0 for every rollout, so `w_a` never
-    reaches the policy. With a scorer it is `w_a` times the score."""
+    """The smoke run's case: the term is 0.0 for every rollout. With a scorer
+    it is `w_a` times the score."""
     supported = make_trajectory(
         searches=("Ada Lovelace",), passages_per_search=[DEFAULT_CORPUS[:2]], answer="Ada Lovelace"
     )
