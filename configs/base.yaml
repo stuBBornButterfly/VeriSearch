@@ -67,6 +67,10 @@ train:
   kl_beta: 0.04
   learning_rate: 1.0e-6
   max_steps: 1000
+  # vLLM beside the trainer on one GPU. These fit a 16 GB card; a 12 GB card
+  # needs configs/gpu_12gb.yaml on top.
+  vllm_gpu_memory_utilization: 0.3
+  vllm_sleep_mode: false
 
 eval:
   bootstrap_resamples: 1000

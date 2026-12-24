@@ -221,6 +221,13 @@ class TrainConfig(BaseModel):
     kl_beta: float = Field(ge=0.0)
     learning_rate: float = Field(gt=0.0)
     max_steps: int = Field(ge=1)
+    # vLLM's share of GPU memory while it generates beside the trainer. 0.3 is
+    # TRL's own default, which fits a 16 GB card; on 12 GB it leaves a 1.5B
+    # model about 0.1 GiB of KV cache, so configs/gpu_12gb.yaml raises it.
+    vllm_gpu_memory_utilization: float = Field(default=0.3, gt=0.0, le=0.95)
+    # Offload vLLM's weights and cache while the trainer takes its step, so the
+    # step gets the whole card. Costs a reload per generation round.
+    vllm_sleep_mode: bool = False
 
     @model_validator(mode="after")
     def _check_group_size(self) -> Self:

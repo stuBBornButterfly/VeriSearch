@@ -303,8 +303,9 @@ def run_training(  # pragma: no cover - needs the [train] extra and a GPU
     """
     # Before torch initialises CUDA. The second 1.5B smoke run died with 616 MB
     # reserved but unallocated; expandable segments let the allocator reuse
-    # that instead of fragmenting. Safe with vLLM because sleep mode is off
-    # (`rl_method.md`, consequence 3), and the caller's own setting wins.
+    # that instead of fragmenting. With sleep mode on (configs/gpu_12gb.yaml),
+    # vLLM's own memory pool turns them off while it allocates and back on
+    # after (vllm/device_allocator/cumem.py in 0.27). The caller's setting wins.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     trl = _module("trl")
     peft = _module("peft")
@@ -378,10 +379,16 @@ def run_training(  # pragma: no cover - needs the [train] extra and a GPU
             # one is asserted below rather than trusted.
             beta=config.train.kl_beta,
             bf16=config.model.dtype == "bfloat16",
+            # The weights in the configured precision. Without it TRL loads the
+            # base model in float32 - twice the memory - and `bf16` above only
+            # sets mixed-precision autocast. Found when 1.5B would not fit 12 GB.
+            model_init_kwargs={"dtype": config.model.dtype},
             max_completion_length=config.env.max_new_tokens,
             use_vllm=True,
             vllm_mode="colocate",
             vllm_max_model_length=CONTEXT_TOKENS,
+            vllm_gpu_memory_utilization=config.train.vllm_gpu_memory_utilization,
+            vllm_enable_sleep_mode=config.train.vllm_sleep_mode,
             generation_kwargs={
                 "stop": list(config.env.stop_sequences),
                 "include_stop_str_in_output": True,
@@ -588,6 +595,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"steps        {max_steps}")
     print(f"group size   {config.train.group_size}")
     print(f"kl beta      {config.train.kl_beta}")
+    print(f"dtype        {config.model.dtype}")
+    sleep = "on" if config.train.vllm_sleep_mode else "off"
+    print(f"vllm memory  {config.train.vllm_gpu_memory_utilization:g} of the GPU, sleep {sleep}")
     print(f"lambda       {config.reward.lambda_retrieval_cost}")
     print(f"retriever    {type(retriever).__name__}")
     # Finding B on #31 is open until both owners pick an option; until then the
@@ -635,5 +645,5 @@ def _smoke_questions() -> list[Question]:
     ]
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover - `python -m` entry, which main() is
     raise SystemExit(main())

@@ -225,7 +225,10 @@ pipeline {
             steps {
                 // A fresh workspace on another machine, so it installs for
                 // itself. [train] because this stage trains.
-                runCmd 'uv sync --locked --extra dev --extra train --python 3.11'
+                // 3.12, not the 3.11 the blocking stages pin: vLLM's flashinfer
+                // kernels annotate with array.array[int], which 3.11 rejects
+                // when vLLM compiles the model. See scripts/02_train.sh.
+                runCmd 'uv sync --locked --extra dev --extra train --python 3.12'
                 runCmd 'bash scripts/02_train.sh --smoke --steps 5'
             }
         }
@@ -247,7 +250,7 @@ pipeline {
                 // with a promoted reference, so a step that runs the policy on
                 // that set has to come first - and that needs the episode loop,
                 // which is why this stage has its own switch.
-                runCmd 'uv sync --locked --extra dev --extra retrieval --extra train --python 3.11'
+                runCmd 'uv sync --locked --extra dev --extra retrieval --extra train --python 3.12'
                 runCmd 'bash scripts/03_eval.sh --regression --n 100 --max-f1-drop 2.0'
             }
         }
