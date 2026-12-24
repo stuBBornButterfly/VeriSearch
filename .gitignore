@@ -21,10 +21,18 @@ venv/
 .coverage.*
 coverage.xml
 htmlcov/
+# JUnit XML written by the unit and integration stages (Jenkinsfile).
+reports/
 
 # Project artifacts (large, regenerated, never committed)
 data/raw/
 data/processed/
+# Smoke builds (`prepare-data --limit N`). Never data, never committed.
+data/smoke/
+# Where scripts/01_build_index.sh writes. `*.faiss` below catches the HNSW
+# graph but not doc_ids.json beside it, nor a brute-force index's vectors.npy
+# (1.4 GB on the full corpus).
+data/index/
 indexes/
 checkpoints/
 outputs/
@@ -33,6 +41,11 @@ results/raw/*
 !results/raw/.gitkeep
 results/figures/*
 !results/figures/.gitkeep
+# ...except the one figure writeup/report.md embeds. Section 2 requires the
+# report to be published with its plots, and a figure that is gitignored renders
+# for its author and nobody else. The table behind it is results/frontier.md,
+# which is not under an ignored path.
+!results/figures/frontier.png
 
 # Model weights
 *.bin
