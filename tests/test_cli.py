@@ -52,7 +52,7 @@ from verisearch.eval.harness import (
 from verisearch.eval.metrics import ConfidenceInterval, FailureReason
 from verisearch.retrieval.client import RetrievalError
 from verisearch.retrieval.embedder import EmbedderSpec, l2_normalize
-from verisearch.retrieval.index import BruteForceIndex
+from verisearch.retrieval.index import BruteForceIndex, load_meta
 from verisearch.serve.benchmark import REPORT_FILENAME as BENCH_FILENAME
 from verisearch.serve.benchmark import REQUESTS_FILENAME, TABLE_HEADER, BenchReport
 from verisearch.serve.local import FakePolicyRunner, make_policy_server, serving
@@ -77,15 +77,15 @@ def write_corpus_file(path: Path, n: int = 3) -> Path:
     return path
 
 
-def build_real_index(directory: Path, n: int = 3) -> Path:
+def build_real_index(directory: Path, n: int = 3, *, prefix: str = "d") -> Path:
     """A real on-disk index, with no embedder.
 
     `BruteForceIndex` is a core-dependency class, so the vectors can be written
     by hand. What the CLI reads from here is `meta.json` - specifically the
-    embedder fingerprint - and that is genuine.
+    embedder and corpus fingerprints - and those are genuine.
     """
     vectors = l2_normalize(np.eye(4, dtype=np.float32)[:n])
-    index = BruteForceIndex.build(vectors, [f"d{i}" for i in range(n)], SPEC)
+    index = BruteForceIndex.build(vectors, [f"{prefix}{i}" for i in range(n)], SPEC)
     index.save(directory)
     return directory
 
@@ -414,7 +414,8 @@ def test_eval_context_takes_the_fingerprint_from_the_index_not_a_flag(
     assert "every baseline run must load this file" in capsys.readouterr().out
 
     context = EvalContext.model_validate_json(out.read_text(encoding="utf-8"))
-    assert context.retriever_fingerprint == SPEC.fingerprint
+    assert context.retriever_fingerprint == load_meta(index_dir).retriever_fingerprint
+    assert context.retriever_fingerprint.startswith(SPEC.fingerprint)
     assert context.n_examples == 3
     assert context.dataset == "hotpotqa"
     assert context.k == 3
@@ -528,6 +529,28 @@ def test_two_indexes_give_two_contexts_that_refuse_to_compare(tmp_path: Path) ->
     right = EvalContext.model_validate_json(second.read_text(encoding="utf-8"))
     with pytest.raises(EvalError, match="retriever_fingerprint"):
         check_comparable(left, right)
+
+
+def test_the_same_embedder_over_another_corpus_refuses_to_compare(tmp_path: Path) -> None:
+    """The gap the corpus fingerprint closes. Same embedder, different documents:
+    before, both contexts carried the same fingerprint and compared cleanly."""
+    examples = write_examples(tmp_path / "dev.jsonl")
+    build_real_index(tmp_path / "index_a")
+    build_real_index(tmp_path / "index_b", prefix="other")
+    contexts = []
+    for name in ("index_a", "index_b"):
+        out = tmp_path / f"{name}.json"
+        argv = ["eval-context", "--index", str(tmp_path / name), "--examples", str(examples)]
+        argv += ["--dataset", "hotpotqa", "--split", "dev", "--out", str(out)]
+        assert main(argv) == 0
+        contexts.append(EvalContext.model_validate_json(out.read_text(encoding="utf-8")))
+
+    from verisearch.eval.baselines import EvalError, check_comparable
+
+    assert load_meta(tmp_path / "index_a").embedder_fingerprint == SPEC.fingerprint
+    assert load_meta(tmp_path / "index_b").embedder_fingerprint == SPEC.fingerprint
+    with pytest.raises(EvalError, match="retriever_fingerprint"):
+        check_comparable(contexts[0], contexts[1])
 
 
 # ---------------------------------------------------------------------------
@@ -1195,14 +1218,20 @@ def test_regression_set_from_too_small_a_pool_says_so(
 def make_reference(
     directory: Path, *, n: int = 3, correct: int = 3, spec: EmbedderSpec = SPEC
 ) -> Path:
-    """A promoted reference: report.json and results.jsonl, as 03_eval.sh writes them."""
+    """A promoted reference: report.json and results.jsonl, as 03_eval.sh writes them.
+
+    Scored against an index built like `build_real_index`'s, so with the default
+    spec it matches the index `regression_argv` builds for tonight's run.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     results = make_results_file(directory / RESULTS_JSONL, n, correct=correct)
+    vectors = l2_normalize(np.eye(4, dtype=np.float32)[:3])
+    index_meta = BruteForceIndex.build(vectors, ["d0", "d1", "d2"], spec).meta
     context = context_for(
         [f"q{i}" for i in range(n)],
         dataset="hotpotqa",
         split="dev",
-        retriever_fingerprint=spec.fingerprint,
+        retriever_fingerprint=index_meta.retriever_fingerprint,
         k=3,
     )
     report = aggregate(
