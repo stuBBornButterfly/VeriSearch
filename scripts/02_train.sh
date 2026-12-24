@@ -30,8 +30,13 @@
 # Every run writes OUT/resolved_config.json before training and OUT/adapter/
 # after, which is what eval and `vllm serve --lora-modules` read.
 #
-# Needs the [train] extra and a GPU for anything but --plan:
-#   uv sync --extra dev --extra train
+# Needs the [train] extra and a GPU for anything but --plan, on Python 3.12:
+#   uv sync --locked --extra dev --extra train --python 3.12
+# (vLLM's flashinfer kernels annotate with `array.array[int]`, which raises on
+# 3.11 the moment vLLM compiles the model.) On a 12 GB card, add the overlay
+# that puts vLLM to sleep while the trainer steps:
+#   CONFIGS="configs/base.yaml configs/dev_1.5b.yaml configs/gpu_12gb.yaml" \
+#     bash scripts/02_train.sh --smoke --steps 5
 set -euo pipefail
 
 CONFIGS="${CONFIGS:-configs/base.yaml configs/dev_1.5b.yaml}"

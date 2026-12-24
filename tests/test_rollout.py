@@ -668,6 +668,29 @@ def test_plan_mode_reports_the_kl_beta_that_will_be_used(
     assert "kl beta      0.04" in capsys.readouterr().out
 
 
+def test_plan_mode_reports_the_weights_dtype_and_vllms_memory(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """TRL loads weights in float32 unless told otherwise, and vLLM's share
+    decides whether the run fits the card. Both are printed before anything
+    loads, so a run that cannot fit is caught from the plan."""
+    main(["--smoke", "--plan"])
+
+    out = capsys.readouterr().out
+    assert "dtype        bfloat16" in out
+    assert "vllm memory  0.3 of the GPU, sleep off" in out
+
+
+def test_plan_mode_on_a_12_gb_card(capsys: pytest.CaptureFixture[str]) -> None:
+    configs = REPO_ROOT / "configs"
+    argv = ["--smoke", "--plan"]
+    for name in ("base.yaml", "dev_1.5b.yaml", "gpu_12gb.yaml"):
+        argv += ["--config", str(configs / name)]
+    main(argv)
+
+    assert "vllm memory  0.55 of the GPU, sleep on" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("loss", "finite"),
     [(0.42, True), (-1.5, True), (float("nan"), False), (float("inf"), False)],

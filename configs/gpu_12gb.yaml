@@ -1,0 +1,20 @@
+# Overlay for a 12 GB card (an RTX 3060), on top of base.yaml and dev_1.5b.yaml:
+#
+#   CONFIGS="configs/base.yaml configs/dev_1.5b.yaml configs/gpu_12gb.yaml" \
+#     bash scripts/02_train.sh
+#
+# Changes where vLLM's memory goes, not what is trained: the model, the reward,
+# the data and every hyperparameter are base.yaml's.
+#
+# Measured on 2026-12-24 with the 5-step 1.5B smoke run: peak 10.2 GB of 12
+# including the desktop, 27-33 s per step. At base.yaml's 0.3, vLLM failed at
+# startup with 0.11 GiB of KV cache for an 8192-token context.
+
+train:
+  # vLLM reserves about 2.5 GB of scratch at startup on top of the weights, so
+  # 0.35 still left too little cache; 0.55 leaves enough.
+  vllm_gpu_memory_utilization: 0.55
+  # Without it the trainer and a 0.55 vLLM do not fit at the same time. The
+  # cost is rl_method.md's consequence 3: vLLM drops its weights after every
+  # generate() call and takes them back for the next, one weight sync per turn.
+  vllm_sleep_mode: true

@@ -427,6 +427,46 @@ def test_kl_beta_zero_is_allowed_as_a_deliberate_ablation() -> None:
     assert TrainConfig(group_size=8, kl_beta=0.0, learning_rate=1e-6, max_steps=1000).kl_beta == 0.0
 
 
+def test_vllm_memory_defaults_are_trls_own() -> None:
+    """Left unset, vLLM gets TRL's default share and stays resident - what fits a
+    16 GB card, so existing configs train exactly as before."""
+    train = TrainConfig(group_size=8, kl_beta=0.04, learning_rate=1e-6, max_steps=1000)
+    assert train.vllm_gpu_memory_utilization == 0.3
+    assert train.vllm_sleep_mode is False
+
+
+@pytest.mark.parametrize(("share", "ok"), [(0.0, False), (0.55, True), (0.95, True), (0.96, False)])
+def test_vllm_memory_share_leaves_the_trainer_some_of_the_card(share: float, ok: bool) -> None:
+    def build() -> TrainConfig:
+        return TrainConfig(
+            group_size=8,
+            kl_beta=0.04,
+            learning_rate=1e-6,
+            max_steps=1000,
+            vllm_gpu_memory_utilization=share,
+        )
+
+    if ok:
+        assert build().vllm_gpu_memory_utilization == share
+    else:
+        with pytest.raises(ValidationError):
+            build()
+
+
+def test_the_12_gb_overlay_changes_only_where_vllm_memory_goes() -> None:
+    """The overlay may move memory around, never change what is trained: the same
+    model, reward, data and hyperparameters as the 16 GB run."""
+    dev = load_config(CONFIG_DIR / "base.yaml", CONFIG_DIR / "dev_1.5b.yaml")
+    small = load_config(
+        CONFIG_DIR / "base.yaml", CONFIG_DIR / "dev_1.5b.yaml", CONFIG_DIR / "gpu_12gb.yaml"
+    )
+    assert small.train.vllm_gpu_memory_utilization == 0.55
+    assert small.train.vllm_sleep_mode is True
+    unchanged = {"vllm_gpu_memory_utilization", "vllm_sleep_mode"}
+    assert small.train.model_dump(exclude=unchanged) == dev.train.model_dump(exclude=unchanged)
+    assert small.model_dump(exclude={"train"}) == dev.model_dump(exclude={"train"})
+
+
 def test_learning_rate_must_be_positive() -> None:
     with pytest.raises(ValidationError):
         TrainConfig(group_size=8, kl_beta=0.04, learning_rate=0.0, max_steps=1000)
