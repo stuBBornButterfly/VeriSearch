@@ -14,10 +14,11 @@ Three details decide whether an eval measures the trained policy at all:
   parses as an unclosed tag and every episode ends on turn one. So
   `include_stop_str_in_output` goes on every request, and it is the first thing
   the tests check.
-* **Raw text in, through `/v1/completions`.** `render_prompt` produces the text
-  training feeds the model, with no chat template. `/v1/chat/completions` would
-  wrap it in one, and the eval would measure a different input from the one the
-  policy was trained on.
+* **Text in, through `/v1/completions`.** `EpisodeConfig.opening_prompt`
+  produces the text training feeds the model, already in the configured prompt
+  format (ChatML in base.yaml). `/v1/chat/completions` would wrap it again, and
+  the eval would measure a different input from the one the policy was trained
+  on.
 * **A failed request raises.** A timeout or a 5xx scored as an empty generation
   would count as the model failing to answer, and section 9's failure breakdown
   would report infrastructure as policy behaviour. The same rule as
