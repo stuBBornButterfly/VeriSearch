@@ -25,13 +25,26 @@ Not by hand. Each table has a command above it that prints exactly those rows,
 and the rule is paste, never retype. The commands:
 
 ```bash
-# Once per experiment. Pins the eval set and the retriever every run shares.
-CONTEXT_ONLY=1 scripts/03_eval.sh
+# The two servers every run talks to: the index, and the policy with every
+# trained adapter under its run name.
+python -m verisearch.cli serve-retrieval --index data/index/corpus --corpus data/processed/corpus.jsonl
+python -m verisearch.cli serve-policy
 
-# Once per system in the baseline table.
-RUN_NAME=prompted KIND=prompted_iterative RESULTS=results/raw/prompted.jsonl scripts/03_eval.sh
+# Once per eval set. Pins the examples and the retriever every run shares.
+python -m verisearch.cli eval-context --index data/index/corpus \
+    --examples data/processed/hotpotqa_test.jsonl --dataset hotpotqa --split test \
+    --out results/raw/hotpotqa_test/context.json
 
-# The frontier table and figure, from the sweep manifest.
+# Once per system in the baseline table. Writes results, report, trajectories
+# and run.json into --out-dir.
+python -m verisearch.cli eval-run --kind prompted_iterative \
+    --examples data/processed/hotpotqa_test.jsonl \
+    --context results/raw/hotpotqa_test/context.json \
+    --run-name prompted_iterative --out-dir results/raw/hotpotqa_test/prompted_iterative
+
+# The sweep: train every lambda, evaluate every lambda, then the frontier.
+PHASE=train scripts/04_sweep.sh
+PHASE=eval EXAMPLES=... CONTEXT=... scripts/04_sweep.sh
 FIGURE=results/figures/frontier.png scripts/04_sweep.sh
 
 # Serving, at concurrency 1/8/32.
