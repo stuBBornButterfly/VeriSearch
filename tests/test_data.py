@@ -37,6 +37,7 @@ from verisearch.data.splits import (
     assign_split,
     bucket,
     find_leakage,
+    leaked_test_ids,
     make_splits,
     subsample,
     summarize,
@@ -462,6 +463,24 @@ def test_no_leakage_on_distinct_questions() -> None:
         _example("b", question="Who scored Gallipoli?", split=Split.TEST),
     ]
     assert find_leakage(examples) == ()
+
+
+@pytest.mark.parametrize(
+    ("splits", "dropped"),
+    [
+        pytest.param((Split.TRAIN, Split.TEST), {"q1"}, id="test-copy-of-train"),
+        pytest.param((Split.TRAIN, Split.TEST, Split.TEST), {"q1", "q2"}, id="every-test-copy"),
+        pytest.param((Split.TRAIN, Split.DEV), set(), id="dev-is-kept"),
+        pytest.param((Split.DEV, Split.TEST), set(), id="no-train-member-no-training-leak"),
+    ],
+)
+def test_leaked_test_ids_are_the_test_copies_of_training_questions(
+    splits: tuple[Split, ...], dropped: set[str]
+) -> None:
+    examples = [
+        _example(f"q{i}", question="Same question?", split=split) for i, split in enumerate(splits)
+    ]
+    assert leaked_test_ids(examples, find_leakage(examples)) == dropped
 
 
 def test_unassigned_examples_cannot_create_a_false_leak() -> None:
