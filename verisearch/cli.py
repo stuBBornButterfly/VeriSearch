@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
@@ -114,7 +115,7 @@ from verisearch.serve.server import ServeError
 from verisearch.train.grpo import RESOLVED_CONFIG_FILENAME
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     import numpy as np
     from numpy.typing import NDArray
@@ -598,6 +599,20 @@ def policy_server_command(
     return command
 
 
+# vLLM's default sampler is flashinfer's, which JIT-compiles its top-k/top-p
+# kernel on first use and so needs nvcc. A machine with only the driver and the
+# wheels' CUDA runtime (the 12 GB PC) has none: `vllm serve` died in its startup
+# warm-up, 2026-12-25. Off, vLLM samples with its own kernel from the same
+# distribution. Training never reaches that path: TRL's requests carry no
+# top-k/top-p. Set the variable yourself to override.
+POLICY_SERVER_ENV = {"VLLM_USE_FLASHINFER_SAMPLER": "0"}
+
+
+def policy_server_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """`environ` with POLICY_SERVER_ENV's defaults filled in, never overriding."""
+    return {**POLICY_SERVER_ENV, **environ}
+
+
 def trained_adapters(checkpoints: Path) -> list[tuple[str, Path]]:
     """Every finished training run under `checkpoints`, by directory name.
 
@@ -633,16 +648,17 @@ def serve_policy(args: argparse.Namespace) -> int:
     for name, path in adapters:
         print(f"adapter     {name} = {path}")
     print(f"command     {' '.join(command)}")
+    env = policy_server_env(os.environ)
+    for key in POLICY_SERVER_ENV:
+        print(f"env         {key}={env[key]}")
     if args.plan:
         print("\nplan only, nothing started. Drop --plan to serve.")
         return 0
-    return _exec(command)  # pragma: no cover - replaces this process with vllm
+    return _exec(command, env)  # pragma: no cover - replaces this process with vllm
 
 
-def _exec(command: Sequence[str]) -> NoReturn:  # pragma: no cover - never returns
-    import os
-
-    os.execv(command[0], list(command))
+def _exec(command: Sequence[str], env: Mapping[str, str]) -> NoReturn:  # pragma: no cover
+    os.execve(command[0], list(command), dict(env))
 
 
 def eval_run(args: argparse.Namespace) -> int:

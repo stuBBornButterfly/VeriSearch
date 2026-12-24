@@ -2073,3 +2073,23 @@ def test_serve_policy_plans_and_refuses_a_bad_memory_share(
     assert "nothing started" in out
     assert main(["--plan", "serve-policy", "--gpu-memory", "1.2"]) == 2
     assert "--gpu-memory must be in" in capsys.readouterr().err
+
+
+def test_the_policy_server_samples_without_nvcc_unless_told_otherwise() -> None:
+    from verisearch.cli import policy_server_env
+
+    assert policy_server_env({"PATH": "/bin"}) == {
+        "PATH": "/bin",
+        "VLLM_USE_FLASHINFER_SAMPLER": "0",
+    }
+    assert policy_server_env({"VLLM_USE_FLASHINFER_SAMPLER": "1"}) == {
+        "VLLM_USE_FLASHINFER_SAMPLER": "1"
+    }
+
+
+def test_serve_policy_shows_the_sampler_setting_in_its_plan(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("VLLM_USE_FLASHINFER_SAMPLER", raising=False)
+    assert main(["--plan", "serve-policy", "--checkpoints", "absent"]) == 0
+    assert "env         VLLM_USE_FLASHINFER_SAMPLER=0" in capsys.readouterr().out
