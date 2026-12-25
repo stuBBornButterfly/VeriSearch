@@ -161,12 +161,35 @@ def test_every_baseline_is_a_column_in_both_results_tables(report: str, kind: Ba
     )
 
 
+def _reproduction_section(report: str) -> str:
+    start = report.index("## 12. Reproduction")
+    return report[start : report.index("\n## ", start + 1)]
+
+
 @pytest.mark.parametrize("kind", list(BaselineKind))
 def test_every_baseline_has_a_reproduction_command(report: str, kind: BaselineKind) -> None:
-    assert f"KIND={kind.value}" in report, (
+    """Every column is produced by an `eval-run --kind` the reproduction names.
+
+    The kind is read from a line that passes `--kind`, or from the `for kind in`
+    loop that feeds one, so prose that mentions a kind in passing does not count.
+    """
+    commands = [
+        line
+        for line in _reproduction_section(report).splitlines()
+        if "--kind" in line or line.lstrip().startswith("for kind in")
+    ]
+    named = {token for line in commands for token in re.split(r"[\s$;]+", line)}
+    assert kind.value in named, (
         f"the reproduction section does not say how to produce the `{kind.value}` "
         "column; a result nobody can rerun is not reproducible"
     )
+
+
+def test_the_reproduction_section_ends_before_the_next_one(report: str) -> None:
+    """The slice above stops at the next heading, not at the end of the file."""
+    section = _reproduction_section(report)
+    assert section.startswith("## 12. Reproduction")
+    assert "## Contributions" not in section
 
 
 def test_every_failure_reason_has_a_row(report: str) -> None:

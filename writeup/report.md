@@ -32,15 +32,17 @@ python -m verisearch.cli serve-policy
 
 # Once per eval set. Pins the examples and the retriever every run shares.
 python -m verisearch.cli eval-context --index data/index/corpus \
-    --examples data/processed/hotpotqa_test.jsonl --dataset hotpotqa --split test \
-    --out results/raw/hotpotqa_test/context.json
+    --examples data/processed/test_in_dist_4000.jsonl \
+    --dataset hotpotqa+2wikimultihopqa --split test --k 3 \
+    --out results/raw/test_in_dist_4000/context.json
 
 # Once per system in the baseline table. Writes results, report, trajectories
 # and run.json into --out-dir.
 python -m verisearch.cli eval-run --kind prompted_iterative \
-    --examples data/processed/hotpotqa_test.jsonl \
-    --context results/raw/hotpotqa_test/context.json \
-    --run-name prompted_iterative --out-dir results/raw/hotpotqa_test/prompted_iterative
+    --examples data/processed/test_in_dist_4000.jsonl \
+    --context results/raw/test_in_dist_4000/context.json \
+    --run-name test_in_dist_4000-prompted_iterative \
+    --out-dir results/raw/test_in_dist_4000/prompted_iterative
 
 # The headline: paired deltas, candidate minus reference, and the joint claim.
 python -m verisearch.cli eval-compare \
@@ -183,10 +185,11 @@ File: `results/raw/test_in_dist_4000/context.json`. The 4,000 are
 **Why a slice and not the full test files.** The two files hold 41,554
 questions. At the measured ~6 episodes a second, one system takes about two
 hours on them, so eight systems take most of a day of the single GPU. At 2,000 a
-dataset, baseline 3's F1 interval on 2,000 training questions was
-[0.097, 0.117], about +/-0.01. That is half the +/-0.02 that section 10 worries
-about at n=500, and every system is scored on the same questions, so the paired
-deltas in section 1 are tighter still.
+dataset, baseline 3's F1 interval on the 2,000 training questions SFT learns
+from was [0.209, 0.247], about +/-0.02, and on the 4,000 test questions the
+untrained baselines' intervals are about +/-0.01 (section 4). Every system is
+scored on the same questions, so the deltas in section 1 are paired, which
+removes the between-question variance an unpaired difference would carry.
 
 The retriever fingerprint is read out of the index's own `meta.json` by
 `verisearch/cli.py eval-context`, and there is no flag to override it. A number
@@ -292,6 +295,12 @@ Reading notes, written before the numbers so they cannot be chosen to suit them:
   no supporting titles, and Musique's are not carried into the prepared set
   (its paragraphs are not in the corpus, section 5), so there is no gold to
   score retrieval against. Before #63 precision was scored as 0.0 there.
+- **`trained` is lambda=0.05**, the `lambda_retrieval_cost` in
+  `configs/base.yaml`, fixed before any training run finished. The other three
+  lambdas are section 6's; they are not candidates for this column.
+- **The unsupported-claim rate of `no_retrieval` is 1.0 by definition.** A claim
+  is supported when a retrieved passage entails it, and that system retrieves
+  nothing. Its column is there for accuracy, not faithfulness.
 - **Answer tokens is a hack canary**, not a quality measure. Section 6: copying
   passages verbatim farms the faithfulness reward, and the signal is length
   climbing while F1 stays flat.
@@ -317,6 +326,10 @@ this is mostly `search_budget_exhausted`; each trajectory still records which.
 `no_answer` holds what is left: episodes that stopped on a parse error. Before
 #43 the order was the other way round and `turn_limit` was empty by
 construction.
+
+For `no_retrieval` every miss is `empty_retrieval` by the same order: it never
+retrieves, so retrieving nothing is checked first and always holds. Read that
+column as correct against not, nothing finer.
 
 ### The headline comparison
 
@@ -543,12 +556,13 @@ check that exists and passes its tests.
 
 Written now, before any number exists, because the list is more honest this way.
 
-**The eval set may be too small to resolve the claim.** At n=500 with roughly
-+/-0.02 F1 intervals, a 0.03 F1 gap is not decisive — the intervals overlap. If
-the sweep comes back looking like that, the fix is more eval examples, not a
-better plot and not a weaker word than "beats". This is already visible in the
-frontier tests, where a 0.03 gap between adjacent lambdas is correctly reported
-as `contested`.
+**The eval set may be too small to resolve the claim.** Written when the plan
+was n=500, where intervals of roughly +/-0.02 F1 would leave a 0.03 F1 gap
+undecided. The sets became 4,000 in distribution and 2,542 out of it (section
+2), which brings the baselines' intervals to about +/-0.01; a gap smaller than
+its paired interval is still reported as unresolved, not as a weaker win. The
+frontier tests show the same rule: a 0.03 gap between adjacent lambdas with
+overlapping intervals is reported as `contested`.
 
 **Faithfulness is NLI entailment, not truth.** A claim entailed by a retrieved
 passage is supported by that passage; if the passage is wrong, the claim scores
@@ -568,9 +582,11 @@ on the frontier this project is claiming.
 passage as relevant when its title is a gold supporting title, which over-credits
 a hit on the right article at the wrong paragraph.
 
-**One seed.** `{{n-seeds}}` seeds per configuration. A single-seed RL result is a
-sample of one from a high-variance process; if only one is affordable, the report
-says one.
+**One seed.** One seed per configuration (seed 42, `configs/base.yaml`): the
+four lambda runs, the SFT run and every eval share one 12 GB card. A single-seed
+RL result is a sample of one from a high-variance process, so a difference
+between two lambdas is evidence about those two runs, not about lambda in
+general.
 
 ---
 
@@ -598,32 +614,121 @@ is checkable after the fact.
 
 ## 12. Reproduction
 
+The sequence that produced every number in this file, in the order it ran. Two
+environments, because vLLM's kernels need 3.12 and nothing else does:
+
+- **Python 3.11**, `uv pip install -e '.[dev,data,retrieval,plot]'`: data, index,
+  the retrieval service, contexts, the frontier and the comparisons (CPU).
+- **Python 3.12**, `uv sync --locked --extra dev --extra train --python 3.12`:
+  anything that runs vLLM — `serve-policy`, `eval-run`, training (GPU).
+
+`CFG` below is `--config configs/base.yaml configs/gpu_12gb.yaml`; the training
+scripts read the same two files from `configs/sweep_lambda.yaml`.
+
 ```bash
-uv pip install -e '.[dev,data,retrieval,plot]'
+C="python -m verisearch.cli"; P=data/processed
+CFG="--config configs/base.yaml configs/gpu_12gb.yaml"
 
-scripts/00_prepare_data.sh            # downloads, splits, builds corpus.jsonl
-scripts/01_build_index.sh --plan      # prints the fingerprint, writes nothing
-scripts/01_build_index.sh
+# 1. Data and index. The download is the only network step.
+scripts/00_prepare_data.sh               # splits, corpus.jsonl, leakage.json, manifest.json
+scripts/01_build_index.sh                # prints the retriever fingerprint
 
-CONTEXT_ONLY=1 scripts/03_eval.sh     # once; every run below shares this file
+# 2. The fixed sets, all seeded.
+$C train-sample --questions $P/hotpotqa_train.jsonl $P/2wikimultihopqa_train.jsonl \
+    --per-file 1000 --out $P/train_sample_2000.jsonl
+for d in hotpotqa 2wikimultihopqa; do
+  $C regression-set --examples $P/${d}_test.jsonl --n 2000 --split test --seed 42 \
+      --out $P/${d}_test_2000.jsonl
+done
+cat $P/hotpotqa_test_2000.jsonl $P/2wikimultihopqa_test_2000.jsonl > $P/test_in_dist_4000.jsonl
+cat $P/musique_ood.jsonl $P/bamboogle_ood.jsonl > $P/test_ood_2542.jsonl
+$C regression-set --examples $P/hotpotqa_dev.jsonl --n 100 --split dev \
+    --out data/regression/hotpotqa_dev_100.jsonl
 
-RUN_NAME=base KIND=no_retrieval       RESULTS=results/raw/base.jsonl     scripts/03_eval.sh
-RUN_NAME=vanilla KIND=vanilla_rag     RESULTS=results/raw/vanilla.jsonl  scripts/03_eval.sh
-RUN_NAME=prompted KIND=prompted_iterative RESULTS=results/raw/prompted.jsonl scripts/03_eval.sh
-RUN_NAME=sft KIND=sft_only            RESULTS=results/raw/sft.jsonl      scripts/03_eval.sh
-RUN_NAME=trained KIND=trained         RESULTS=results/raw/trained.jsonl  scripts/03_eval.sh
+# 3. One context per set: the examples and the retriever every run on it shares.
+$C eval-context --index data/index/corpus --examples $P/test_in_dist_4000.jsonl \
+    --dataset hotpotqa+2wikimultihopqa --split test --k 3 \
+    --out results/raw/test_in_dist_4000/context.json
+$C eval-context --index data/index/corpus --examples $P/test_ood_2542.jsonl \
+    --dataset musique+bamboogle --split ood --k 3 \
+    --out results/raw/test_ood_2542/context.json
+$C eval-context --index data/index/corpus --examples $P/train_sample_2000.jsonl \
+    --dataset hotpotqa+2wikimultihopqa --split train \
+    --out results/raw/train_sample_2000/context.json
+$C eval-context --index data/index/corpus --examples data/regression/hotpotqa_dev_100.jsonl \
+    --dataset hotpotqa --split dev --out results/raw/dev100/context.json
 
-FIGURE=results/figures/frontier.png scripts/04_sweep.sh
-scripts/05_serve_bench.sh
+# 4. The retrieval service, up for everything below.
+$C serve-retrieval --index data/index/corpus --corpus $P/corpus.jsonl
+
+# 5. The untrained systems (3.12, behind `$C serve-policy --checkpoints checkpoints
+#    --gpu-memory 0.6`). Baseline 3 on the training questions first: SFT learns
+#    from its correct episodes.
+$C eval-run --kind prompted_iterative --examples $P/train_sample_2000.jsonl \
+    --context results/raw/train_sample_2000/context.json --run-name train-prompted \
+    --out-dir results/raw/train_sample_2000/prompted_iterative $CFG
+for set in test_in_dist_4000 test_ood_2542; do
+  for kind in prompted_iterative vanilla_rag no_retrieval; do
+    $C eval-run --kind $kind --examples $P/$set.jsonl \
+        --context results/raw/$set/context.json --run-name $set-$kind \
+        --out-dir results/raw/$set/$kind $CFG
+  done
+done
+
+# 6. Training (3.12, serve-policy stopped: training colocates its own vLLM).
+python -m verisearch.train.sft --run results/raw/train_sample_2000/prompted_iterative \
+    --out checkpoints/sft --config configs/base.yaml --config configs/gpu_12gb.yaml
+PHASE=train scripts/04_sweep.sh          # lambda 0, 0.02, 0.05, 0.1; 1,000 + 1,000 questions
+
+# 7. The trained systems (serve-policy again, now serving every adapter).
+for set in test_in_dist_4000 test_ood_2542; do
+  $C eval-run --kind sft_only --examples $P/$set.jsonl --context results/raw/$set/context.json \
+      --run-name $set-sft_only --out-dir results/raw/$set/sft_only \
+      --checkpoint checkpoints/sft --model sft $CFG
+done
+PHASE=eval EXAMPLES=$P/test_in_dist_4000.jsonl \
+    CONTEXT=results/raw/test_in_dist_4000/context.json scripts/04_sweep.sh
+ln -s ../sweep_lambda/lambda_frontier-lam0.05 results/raw/test_in_dist_4000/trained
+for lam in 0.05 0 0.02 0.1; do      # out of distribution; 0.05 is the `trained` column
+  out=results/raw/test_ood_2542/sweep/lambda_frontier-lam$lam
+  [ $lam = 0.05 ] && out=results/raw/test_ood_2542/trained
+  $C eval-run --kind trained --examples $P/test_ood_2542.jsonl \
+      --context results/raw/test_ood_2542/context.json --run-name test_ood_2542-lambda_frontier-lam$lam \
+      --out-dir $out --checkpoint checkpoints/lambda_frontier-lam$lam \
+      --model lambda_frontier-lam$lam $CFG
+done
+$C eval-run --kind trained --examples data/regression/hotpotqa_dev_100.jsonl \
+    --context results/raw/dev100/context.json --run-name regression-reference \
+    --out-dir data/regression/reference \
+    --checkpoint checkpoints/lambda_frontier-lam0.05 --model lambda_frontier-lam0.05 $CFG
+
+# 8. The frontier and section 1's comparisons (3.11, CPU), candidate minus reference.
+FIGURE=results/figures/frontier.png OUT=results/frontier.md scripts/04_sweep.sh
+for set in test_in_dist_4000 test_ood_2542; do
+  for ref in prompted_iterative vanilla_rag no_retrieval sft_only; do
+    $C eval-compare --reference results/raw/$set/$ref --candidate results/raw/$set/trained \
+        --out results/raw/comparisons/$set-trained-vs-$ref.json
+  done
+  $C eval-compare --reference results/raw/$set/prompted_iterative \
+      --candidate results/raw/$set/sft_only \
+      --out results/raw/comparisons/$set-sft_only-vs-prompted_iterative.json
+done
+
+# 9. Serving (serve-policy up): the policy server, then the benchmark.
+$C serve-api --model lambda_frontier-lam0.05 --checkpoint checkpoints/lambda_frontier-lam0.05 $CFG
+CONFIG="configs/base.yaml configs/gpu_12gb.yaml" scripts/05_serve_bench.sh   # dev questions, 1/8/32
 ```
 
-Training is `scripts/02_train.sh` and needs a GPU; `results/raw/*.jsonl` comes
-from the harness running a policy. The index build and the sweep both honour
-`--plan`, which runs everything up to the first write and stops.
+Every eval-run writes `results.jsonl`, `report.json`, the trajectories and
+`run.json` into its `--out-dir`; the tables above are those reports, pasted.
+`results/` and `checkpoints/` are git-ignored, so the numbers live with the
+machine that measured them, and the fingerprints are what tie them to this
+sequence.
 
-Every fingerprint in section 2 is reproducible from this sequence. If a rebuilt
-index produces a different retriever fingerprint, the numbers in this report were
-measured against something else, and the report is stale rather than merely old.
+`01_build_index.sh`, `02_train.sh` and `04_sweep.sh` honour `--plan`, which
+runs everything up to the first write and stops. If a rebuilt index produces a different retriever fingerprint,
+the numbers in this report were measured against something else, and the report
+is stale rather than merely old.
 
 ---
 
