@@ -86,6 +86,7 @@ from verisearch.eval.harness import (
     RESULTS_JSONL,
     EvalRun,
     aggregate,
+    compare_runs,
     load_run,
     read_results,
     write_report,
@@ -1010,6 +1011,33 @@ def eval_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def eval_compare(args: argparse.Namespace) -> int:
+    """Section 1's headline: paired deltas between two finished runs, and the claim.
+
+    `compare_runs` over two `eval-run` directories, candidate minus reference.
+    Both have to be on the same context (`check_comparable`), with rows for the
+    same questions in the same order, or it refuses: a paired delta over
+    mismatched rows compares each question with a different one and still
+    prints a narrow interval.
+    """
+    reference_dir, candidate_dir = Path(args.reference), Path(args.candidate)
+    try:
+        reference = load_run(reference_dir / REPORT_JSON, reference_dir / RESULTS_JSONL)
+        candidate = load_run(candidate_dir / REPORT_JSON, candidate_dir / RESULTS_JSONL)
+        comparison = compare_runs(reference, candidate, resamples=args.resamples, seed=args.seed)
+    except _EXPECTED as exc:
+        return _fail(str(exc))
+
+    print(comparison.summary())
+    if args.out is None or args.plan:
+        return 0
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(comparison.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    print(f"\nwrote {out}")
+    return 0
+
+
 def sweep_points_command(args: argparse.Namespace) -> int:
     """`scripts/04_sweep.sh`: one line per point - run name, lambda, run directory.
 
@@ -1439,6 +1467,18 @@ def _add_eval_report(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     parser.set_defaults(handler=eval_report)
 
 
+def _add_eval_compare(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "eval-compare", help="paired deltas between two eval-run directories, and the claim"
+    )
+    parser.add_argument("--reference", required=True, help="eval-run directory compared against")
+    parser.add_argument("--candidate", required=True, help="eval-run directory under test")
+    parser.add_argument("--resamples", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--out", help="also write the comparison as JSON here")
+    parser.set_defaults(handler=eval_compare)
+
+
 def _add_sweep_points(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "sweep-points", help="list a sweep's points: run name, lambda, run directory"
@@ -1541,6 +1581,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_serve_policy(subparsers)
     _add_serve_api(subparsers)
     _add_eval_report(subparsers)
+    _add_eval_compare(subparsers)
     _add_sweep_points(subparsers)
     _add_frontier(subparsers)
     _add_regression_set(subparsers)
