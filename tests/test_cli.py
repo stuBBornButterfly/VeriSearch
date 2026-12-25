@@ -42,6 +42,7 @@ from verisearch.data.datasets import (
 from verisearch.eval.baselines import BaselineKind, EvalContext, context_for
 from verisearch.eval.frontier import REPORT_FILENAME
 from verisearch.eval.harness import (
+    Comparison,
     EvalReport,
     aggregate,
     read_results,
@@ -850,6 +851,116 @@ def test_eval_report_is_seeded_so_two_runs_agree(tmp_path: Path) -> None:
     assert main([*argv, "--out", str(first)]) == 0
     assert main([*argv, "--out", str(second)]) == 0
     assert first.read_text(encoding="utf-8") == second.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# eval-compare
+# ---------------------------------------------------------------------------
+
+
+def run_on_disk(tmp_path: Path, name: str, context: EvalContext, *, correct: int) -> Path:
+    """An eval-run directory: report.json and results.jsonl, on `context`."""
+    run_dir = tmp_path / name
+    run_dir.mkdir()
+    results = make_results_file(run_dir / RESULTS_JSONL, context.n_examples, correct=correct)
+    report = aggregate(
+        read_results(results),
+        run_name=name,
+        kind=BaselineKind.PROMPTED_ITERATIVE,
+        context=context,
+        resamples=50,
+        seed=42,
+    )
+    write_report(report, run_dir / REPORT_JSON)
+    return run_dir
+
+
+def test_eval_compare_prints_paired_deltas_candidate_minus_reference(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, context = context_on_disk(tmp_path)
+    reference = run_on_disk(tmp_path, "prompted", context, correct=1)
+    candidate = run_on_disk(tmp_path, "trained", context, correct=3)
+    out = tmp_path / "comparison.json"
+
+    code = main(
+        [
+            "eval-compare",
+            "--reference",
+            str(reference),
+            "--candidate",
+            str(candidate),
+            "--resamples",
+            "50",
+            "--out",
+            str(out),
+        ]
+    )
+    printed = capsys.readouterr().out
+
+    assert code == 0
+    assert "trained vs prompted, paired on n=3" in printed
+    written = Comparison.model_validate_json(out.read_text(encoding="utf-8"))
+    assert written.f1_delta.point == pytest.approx(2 / 3)
+    assert written.searches_delta.point == 0.0
+    # No scorer behind these rows, so no faithfulness delta and no claim -
+    # never a two-part claim labelled as the headline.
+    assert written.unsupported_rate_delta is None
+    assert written.claim is None
+    assert "no example where both answered" in printed
+
+
+def test_eval_compare_refuses_runs_on_different_contexts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, three = context_on_disk(tmp_path, n=3)
+    _, four = context_on_disk(tmp_path, n=4)
+    reference = run_on_disk(tmp_path, "a", three, correct=1)
+    candidate = run_on_disk(tmp_path, "b", four, correct=1)
+
+    code = main(["eval-compare", "--reference", str(reference), "--candidate", str(candidate)])
+
+    assert code == 2
+    assert capsys.readouterr().err
+
+
+def test_eval_compare_without_a_run_fails_rather_than_comparing_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, context = context_on_disk(tmp_path)
+    reference = run_on_disk(tmp_path, "a", context, correct=1)
+
+    code = main(
+        ["eval-compare", "--reference", str(reference), "--candidate", str(tmp_path / "missing")]
+    )
+
+    assert code == 2
+    assert "missing" in capsys.readouterr().err
+
+
+def test_eval_compare_plan_prints_but_writes_nothing(tmp_path: Path) -> None:
+    _, context = context_on_disk(tmp_path)
+    reference = run_on_disk(tmp_path, "a", context, correct=1)
+    candidate = run_on_disk(tmp_path, "b", context, correct=2)
+    out = tmp_path / "comparison.json"
+
+    code = main(
+        [
+            "--plan",
+            "eval-compare",
+            "--reference",
+            str(reference),
+            "--candidate",
+            str(candidate),
+            "--resamples",
+            "50",
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert code == 0
+    assert not out.exists()
 
 
 # ---------------------------------------------------------------------------

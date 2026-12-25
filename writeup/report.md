@@ -42,6 +42,11 @@ python -m verisearch.cli eval-run --kind prompted_iterative \
     --context results/raw/hotpotqa_test/context.json \
     --run-name prompted_iterative --out-dir results/raw/hotpotqa_test/prompted_iterative
 
+# The headline: paired deltas, candidate minus reference, and the joint claim.
+python -m verisearch.cli eval-compare \
+    --reference results/raw/test_in_dist_4000/prompted_iterative \
+    --candidate results/raw/test_in_dist_4000/trained
+
 # The sweep: train every lambda, evaluate every lambda, then the frontier.
 PHASE=train scripts/04_sweep.sh
 PHASE=eval EXAMPLES=... CONTEXT=... scripts/04_sweep.sh
