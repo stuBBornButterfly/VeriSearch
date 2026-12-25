@@ -19,6 +19,7 @@
 #   bash scripts/02_train.sh --smoke --steps 5
 #   QUESTIONS=data/processed/hotpotqa_train.jsonl LIMIT=20 bash scripts/02_train.sh
 #   LAMBDA=0.02 OUT=checkpoints/lambda-0.02 bash scripts/02_train.sh
+#   LAMBDA=0.02 OUT=checkpoints/lambda-0.02 bash scripts/02_train.sh --resume
 #   bash scripts/02_train.sh --plan
 #
 # QUESTIONS takes one or more files, space-separated. PER_FILE=N draws N from
@@ -46,12 +47,16 @@ LIMIT="${LIMIT:-}"
 PER_FILE="${PER_FILE:-}"
 LAMBDA="${LAMBDA:-}"
 
-# --steps, --smoke and --plan are forwarded; anything else is rejected here
+# --resume continues from the newest checkpoint-N in OUT (every 100 steps), and
+# refuses one trained under a different config.
+#
+# --steps, --smoke, --plan and --resume are forwarded; anything else is rejected here
 # rather than passed along, because a typo that reaches argparse as an unknown
 # flag is a failed nightly build that looks like a training failure.
 STEPS=()
 SMOKE=()
 PLAN=()
+RESUME=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --smoke)
@@ -60,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --plan)
       PLAN=(--plan)
+      shift
+      ;;
+    --resume)
+      RESUME=(--resume)
       shift
       ;;
     --steps)
@@ -81,7 +90,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "error: unknown flag: $1" >&2
-      echo "       supported: --smoke, --steps N, --plan" >&2
+      echo "       supported: --smoke, --steps N, --plan, --resume" >&2
       exit 2
       ;;
   esac
@@ -146,4 +155,5 @@ echo "           out:     ${OUT}"
   ${STEPS[@]+"${STEPS[@]}"} \
   ${SMOKE[@]+"${SMOKE[@]}"} \
   ${PLAN[@]+"${PLAN[@]}"} \
+  ${RESUME[@]+"${RESUME[@]}"} \
   ${EXTRA[@]+"${EXTRA[@]}"}

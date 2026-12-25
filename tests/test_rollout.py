@@ -40,9 +40,11 @@ from verisearch.train.grpo import (
     _module,
     _question_for,
     index_prompts,
+    latest_checkpoint,
     load_question_set,
     load_questions,
     main,
+    resume_point,
     rewards_for_trajectories,
     summarize_history,
     write_resolved_config,
@@ -939,7 +941,7 @@ def test_the_resolved_config_round_trips(tmp_path: Path) -> None:
 
 
 def _fake_training(
-    loss: float,
+    loss: float, resumed: list[Path | None] | None = None
 ) -> tuple[list[tuple[Config, Path]], object]:
     seen: list[tuple[Config, Path]] = []
 
@@ -951,8 +953,11 @@ def _fake_training(
         output_dir: Path,
         max_steps: int,
         scorer: object = None,
+        resume_from: Path | None = None,
     ) -> TrainSummary:
         assert questions
+        if resumed is not None:
+            resumed.append(resume_from)
         # Every caller of this fake is a smoke run, which leaves faithfulness out.
         assert scorer is None
         # Written before the trainer starts, so a run that dies still says
@@ -990,6 +995,128 @@ def test_a_non_finite_loss_fails_the_run(
 
     assert main(["--smoke", "--steps", "1", "--out", str(tmp_path / "run")]) == 1
     assert "FAIL: the loss is not finite" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Resuming a run that was cut off
+# ---------------------------------------------------------------------------
+
+
+def _checkpoint(run: Path, step: int, *, complete: bool = True) -> Path:
+    path = run / f"checkpoint-{step}"
+    path.mkdir(parents=True)
+    if complete:
+        (path / "trainer_state.json").write_text("{}", encoding="utf-8")
+    return path
+
+
+def test_the_latest_checkpoint_is_chosen_by_step_not_by_name(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _checkpoint(run, 500)
+    newest = _checkpoint(run, 1000)
+    (run / "checkpoint-notes").mkdir()
+    (run / "adapter").mkdir()
+
+    assert latest_checkpoint(run) == newest
+
+
+def test_a_checkpoint_cut_off_mid_save_is_skipped(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    whole = _checkpoint(run, 500)
+    _checkpoint(run, 600, complete=False)
+
+    assert latest_checkpoint(run) == whole
+
+
+def test_no_checkpoint_means_none(tmp_path: Path) -> None:
+    assert latest_checkpoint(tmp_path / "missing") is None
+    (tmp_path / "run").mkdir()
+    assert latest_checkpoint(tmp_path / "run") is None
+
+
+def test_resume_continues_a_run_trained_under_the_same_config(tmp_path: Path) -> None:
+    config = load_config().with_lambda(0.0)
+    run = tmp_path / "run"
+    write_resolved_config(config, run)
+    checkpoint = _checkpoint(run, 500)
+
+    assert resume_point(config, run) == checkpoint
+    assert resume_point(config, tmp_path / "fresh") is None
+
+
+def test_resume_refuses_a_run_trained_under_another_config(tmp_path: Path) -> None:
+    """The checkpoint has the weights and the optimizer, not the reward: going on
+    under another lambda would make an adapter no config describes."""
+    run = tmp_path / "run"
+    write_resolved_config(load_config().with_lambda(0.0), run)
+    _checkpoint(run, 500)
+
+    with pytest.raises(TrainError, match="splice two runs"):
+        resume_point(load_config().with_lambda(0.1), run)
+
+
+def test_resume_refuses_a_checkpoint_with_no_config_beside_it(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    _checkpoint(run, 500)
+
+    with pytest.raises(TrainError, match="config is unknown"):
+        resume_point(load_config(), run)
+
+
+def test_the_resume_flag_hands_the_checkpoint_to_the_trainer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    resumed: list[Path | None] = []
+    _, fake = _fake_training(0.1, resumed)
+    monkeypatch.setattr(grpo, "run_training", fake)
+    run = tmp_path / "run"
+    write_resolved_config(load_config(), run)
+    checkpoint = _checkpoint(run, 500)
+
+    assert main(["--smoke", "--steps", "1", "--out", str(run), "--resume"]) == 0
+    assert f"resume       {checkpoint}" in capsys.readouterr().out
+    assert resumed == [checkpoint]
+
+
+def test_the_resume_flag_with_nothing_saved_starts_at_step_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    resumed: list[Path | None] = []
+    _, fake = _fake_training(0.1, resumed)
+    monkeypatch.setattr(grpo, "run_training", fake)
+
+    assert main(["--smoke", "--steps", "1", "--out", str(tmp_path / "run"), "--resume"]) == 0
+    assert "resume       none yet, from step 0" in capsys.readouterr().out
+    assert resumed == [None]
+
+
+def test_without_the_flag_a_saved_checkpoint_is_not_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resumed: list[Path | None] = []
+    _, fake = _fake_training(0.1, resumed)
+    monkeypatch.setattr(grpo, "run_training", fake)
+    run = tmp_path / "run"
+    write_resolved_config(load_config(), run)
+    _checkpoint(run, 500)
+
+    assert main(["--smoke", "--steps", "1", "--out", str(run)]) == 0
+    assert resumed == [None]
+
+
+def test_a_refused_resume_exits_2_before_writing_anything(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = tmp_path / "run"
+    write_resolved_config(load_config().with_lambda(0.0), run)
+    _checkpoint(run, 500)
+    before = (run / RESOLVED_CONFIG_FILENAME).read_text(encoding="utf-8")
+
+    code = main(["--smoke", "--out", str(run), "--resume", "--lambda-cost", "0.1"])
+
+    assert code == 2
+    assert "splice two runs" in capsys.readouterr().err
+    assert (run / RESOLVED_CONFIG_FILENAME).read_text(encoding="utf-8") == before
 
 
 def test_plan_mode_writes_nothing(tmp_path: Path) -> None:

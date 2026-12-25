@@ -35,6 +35,7 @@ import json
 import math
 import os
 import random
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
@@ -132,7 +133,7 @@ class _Trainer(Protocol):
     args: _TrainerArgs
     state: _TrainerState
 
-    def train(self) -> None: ...
+    def train(self, resume_from_checkpoint: str | None = None) -> None: ...
 
     def save_model(self, output_dir: str) -> None: ...
 
@@ -246,6 +247,65 @@ def _question_from_row(row: Mapping[str, object], path: str | Path) -> Question:
     )
 
 
+# TRL's resumable checkpoints: `checkpoint-N` beside the run's config, each the
+# adapter, optimizer, scheduler and RNG state at step N. The transformers default
+# is every 500 steps; on 2026-12-25 a lost session took lambda=0 down at step 716
+# and only step 500 was on disk. Every 100 steps bounds that loss to about an
+# hour, and two kept bound the disk to two checkpoints (~230 MB each) a run.
+CHECKPOINT_PREFIX = "checkpoint-"
+SAVE_STEPS = 100
+SAVE_TOTAL_LIMIT = 2
+# transformers writes this last when it saves a checkpoint, so a directory
+# without it is a save that was cut off.
+TRAINER_STATE_FILENAME = "trainer_state.json"
+
+
+def latest_checkpoint(output_dir: Path) -> Path | None:
+    """The newest complete `checkpoint-N` in a run directory, by step number.
+
+    By number, not by name: `checkpoint-1000` sorts before `checkpoint-500` as a
+    string. A checkpoint without its trainer state was cut off mid-save and is
+    skipped rather than resumed from.
+    """
+    if not output_dir.is_dir():
+        return None
+    found: list[tuple[int, Path]] = []
+    for path in output_dir.iterdir():
+        step = path.name.removeprefix(CHECKPOINT_PREFIX)
+        if (
+            path.name.startswith(CHECKPOINT_PREFIX)
+            and step.isdigit()
+            and (path / TRAINER_STATE_FILENAME).is_file()
+        ):
+            found.append((int(step), path))
+    return max(found)[1] if found else None
+
+
+def resume_point(config: Config, output_dir: Path) -> Path | None:
+    """Where `--resume` continues from: the newest checkpoint, or None for step 0.
+
+    Refuses a run directory whose `resolved_config.json` is not this config. A
+    checkpoint carries weights and optimizer state but not the reward, the
+    lambda or the data, so resuming one under another config would splice two
+    runs into one adapter that neither config describes.
+    """
+    checkpoint = latest_checkpoint(output_dir)
+    if checkpoint is None:
+        return None
+    path = output_dir / RESOLVED_CONFIG_FILENAME
+    if not path.is_file():
+        msg = f"{checkpoint} has no {RESOLVED_CONFIG_FILENAME} beside it: its config is unknown"
+        raise TrainError(msg)
+    written = Config.model_validate_json(path.read_text(encoding="utf-8"))
+    if written != config:
+        msg = (
+            f"{output_dir} was trained with config {written.fingerprint}, not "
+            f"{config.fingerprint}; resuming would splice two runs"
+        )
+        raise TrainError(msg)
+    return checkpoint
+
+
 def write_resolved_config(config: Config, output_dir: Path) -> Path:
     """Write the config a run actually used next to its checkpoints.
 
@@ -310,8 +370,12 @@ def run_training(  # pragma: no cover - needs the [train] extra and a GPU
     max_steps: int,
     tokenizer: Tokenizer | None = None,
     scorer: FaithfulnessScorer | None = None,
+    resume_from: Path | None = None,
 ) -> TrainSummary:
     """Wire TRL to our rollout and our reward, run, and report.
+
+    `resume_from` is a `checkpoint-N` from `resume_point`; the trainer restores
+    its step, optimizer, scheduler and RNG and carries on to `max_steps`.
 
     Deliberately one function: the trainer objects are untyped to `mypy` (no
     stubs for `trl`), so keeping them inside a single call means nothing
@@ -418,6 +482,8 @@ def run_training(  # pragma: no cover - needs the [train] extra and a GPU
             # std, KL, completion length, searches per rollout) is the only way a
             # reward hack is visible while it is happening.
             logging_steps=1,
+            save_steps=SAVE_STEPS,
+            save_total_limit=SAVE_TOTAL_LIMIT,
             seed=config.seed,
             report_to="wandb" if config.logging.wandb_project else "none",
             run_name=f"lambda-{config.reward.lambda_retrieval_cost}",
@@ -437,7 +503,7 @@ def run_training(  # pragma: no cover - needs the [train] extra and a GPU
         msg = f"KL beta did not reach the trainer: {trainer.args.beta} != {config.train.kl_beta}"
         raise TrainError(msg)
 
-    trainer.train()
+    trainer.train(resume_from_checkpoint=None if resume_from is None else str(resume_from))
     trainer.save_model(str(output_dir / ADAPTER_DIRNAME))
     return _summarize(trainer, max_steps, output_dir)
 
@@ -575,6 +641,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="tiny run against the fake retriever; asserts the loss is finite",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue from the newest checkpoint-N in --out; from step 0 if there is none",
+    )
     parser.add_argument("--plan", action="store_true", help="print the plan and change nothing")
     args = parser.parse_args(argv)
 
@@ -619,6 +690,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         faith = config.faithfulness
         print(f"faithfulness on - {faith.nli_model} on {faith.device}, in the reward")
     print(f"output       {args.out}")
+    resume_from: Path | None = None
+    if args.resume:
+        try:
+            resume_from = resume_point(config, Path(args.out))
+        except TrainError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"resume       {resume_from if resume_from is not None else 'none yet, from step 0'}")
     if args.plan:
         print("--plan given, stopping before the trainer")
         return 0
@@ -631,6 +710,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_dir=Path(args.out),
         max_steps=max_steps,
         scorer=scorer,
+        resume_from=resume_from,
     )
     print(f"final loss   {summary.final_loss}")
     print(f"mean reward  {summary.mean_reward}")
