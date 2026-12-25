@@ -32,7 +32,8 @@
 # The figure needs the [plot] extra:  uv pip install -e '.[plot]'
 #
 # Usage:
-#   PHASE=train scripts/04_sweep.sh           # all four points, about 14 h each
+#   PHASE=train scripts/04_sweep.sh           # all four points, about 10 h each
+#   PHASE=train scripts/04_sweep.sh --resume  # a point cut off mid-run continues
 #   PHASE=eval EXAMPLES=data/processed/hotpotqa_test.jsonl \
 #       CONTEXT=results/raw/hotpotqa_test/context.json scripts/04_sweep.sh
 #   scripts/04_sweep.sh                       # phase 3, the default
