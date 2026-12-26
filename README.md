@@ -1,26 +1,68 @@
 # VeriSearch
 
-**RL-trained retrieval reasoner with a faithfulness reward.**
+**RL-trained retrieval reasoning with a faithfulness reward.**
 
-A small LLM trained with GRPO to interleave reasoning and retrieval: it decides *when* to
-search, *what* to search for, and *when it has enough evidence* to answer. Rewarded on
-verifiable correctness, citation faithfulness, and retrieval cost.
+A small LLM (Qwen2.5-1.5B-Instruct) trained with GRPO to interleave reasoning and retrieval: it
+decides *when* to search, *what* to search for, and *when it has enough evidence* to answer. The
+reward pays for a correct answer, for claims the retrieved passages support, and charges for
+every search.
 
-> Status: **P0 — setup.** No results yet. Every number in this README will carry a 95%
-> bootstrap confidence interval and a W&B run link, or it will not be here.
+> **Status: complete.** Trained and evaluated 2026-12-24 to 2026-12-27 on one RTX 3060. The
+> headline claim holds: against prompted iterative RAG, the trained policy answers better,
+> makes fewer unsupported claims and searches less, each with its 95% interval on the
+> required side of zero, in distribution and out of it.
+>
+> The full write-up, with every number, its 95% bootstrap interval and the command that
+> produced it, is **[writeup/report.md](writeup/report.md)**. Method detail is in
+> [writeup/rl_method.md](writeup/rl_method.md); what went wrong and how it was found is in
+> [writeup/failure_cases.md](writeup/failure_cases.md).
 
-The full brief and working agreement is [PROJECT.md](PROJECT.md).
+---
+
+## Results
+
+| System | F1, in-dist (4,000) | Unsupported claims | Searches / q | F1, OOD (2,542) |
+|---|---|---|---|---|
+| No retrieval (base model) | 0.184 [0.173, 0.195] | 1.000 [1.000, 1.000] | 0.000 [0.000, 0.000] | 0.094 [0.085, 0.103] |
+| Vanilla RAG | 0.296 [0.283, 0.310] | 0.246 [0.232, 0.259] | 1.000 [1.000, 1.000] | 0.075 [0.067, 0.084] |
+| Prompted iterative RAG | 0.219 [0.205, 0.230] | 0.252 [0.238, 0.266] | 1.360 [1.342, 1.378] | 0.052 [0.045, 0.060] |
+| SFT only | 0.307 [0.293, 0.321] | 0.252 [0.238, 0.266] | 1.488 [1.471, 1.504] | 0.064 [0.056, 0.071] |
+| **GRPO, lambda=0.05 (this project)** | 0.369 [0.355, 0.383] | 0.242 [0.229, 0.257] | 1.031 [1.026, 1.037] | 0.064 [0.056, 0.072] |
+
+Every cell is a point estimate and its 95% bootstrap interval; in-distribution is 2,000
+HotpotQA + 2,000 2WikiMultihopQA test questions, out-of-distribution is Musique + Bamboogle.
+The trained system is λ=0.05, fixed before training finished.
+
+**The claim, paired per question against prompted iterative RAG:** F1 +0.151 [+0.135,
++0.167], unsupported-claim rate -0.031 [-0.047, -0.014], searches -0.329 [-0.346, -0.311].
+Out of distribution: +0.012, -0.030 and -0.200, all three holding.
+
+What the headline leaves out, all in the report:
+
+- **The faithfulness gain is small.** Three points, and not detected against vanilla RAG. At
+  two-token answers the NLI-based unsupported rate has a floor near 0.2 that no system gets
+  under (report section 10, failure case 12).
+- **Out of distribution, retrieval hurts.** Most of Musique's evidence is not in the corpus,
+  and the base model without retrieval has the best F1 there; the trained policy beats its
+  reference but not vanilla RAG or no retrieval.
+- **The λ sweep has no monotone trade-off.** From λ=0.02 up, searches and F1 fall together;
+  λ=0 searched less than λ=0.02. One seed per point.
+- **Three of the four policies stopped writing a `<think>` turn.** Nothing in the reward paid
+  for one (failure case 11).
+- **The W&B runs are offline** until the owner syncs them.
+
+![Accuracy versus searches across the λ sweep](results/figures/frontier.png)
 
 ---
 
 ## The idea in 60 seconds
 
-Ask *"Which director of the 1999 film that won Best Picture was born in Australia?"*
+Ask *"In which country was the director of the film Amélie born?"*
 
-Normal RAG searches once with the original question and answers. That fails twice over.
-It needs two hops — find the film, *then* find the director's birthplace — and the second
-query cannot be written until the first one returns. And when the retrieved passages come
-back weak, the model fills the gap with a confident guess that no document supports.
+Normal RAG searches once with the question and answers. That fails twice over. The question
+needs two hops - find the film's director, *then* find where he was born - and the second
+query can't be written until the first one returns. And when the passages come back weak, the
+model fills the gap with a confident guess that no document supports.
 
 VeriSearch trains the loop instead of scripting it:
 
@@ -28,17 +70,166 @@ VeriSearch trains the loop instead of scripting it:
 question → think → search → read → think → search → read → answer
 ```
 
-The model chooses how many loops. The reward has three terms pulling against each other:
+The model chooses how many loops, up to a budget of four searches. The reward has three terms
+pulling against each other:
 
 | Term | What it measures | Weight |
 |---|---|---|
-| correctness | token F1 vs gold answer, plus EM bonus | `w_c = 1.0` |
-| faithfulness | fraction of atomic claims entailed by *retrieved* passages | `w_a = 0.5` |
-| retrieval cost | searches / `SEARCH_BUDGET`, subtracted | `λ` swept |
+| correctness | token F1 against the gold answer, plus an exact-match bonus | `1.0` |
+| faithfulness | share of the answer's claims entailed by a *retrieved* passage (DeBERTa-v3 NLI) | `0.5` |
+| format | the episode followed the protocol | `0.2` |
+| retrieval cost | `λ × searches / 4`, subtracted | λ swept: 0, 0.02, 0.05, 0.1 |
 
-Faithfulness is the anti-hallucination lever and the part most work skips. Retrieval cost
-is the dial: turn it up and the model searches less. Four models trained at four λ values
-give an accuracy-vs-retrieval frontier — *how much accuracy does one more search buy?*
+Faithfulness is the anti-hallucination lever. Retrieval cost is the dial: turn it up and the
+model should search less. Four models trained at four λ values give an accuracy-against-searches
+frontier.
+
+---
+
+## Quickstart
+
+The library, tests and CI run on Python 3.11 with no GPU:
+
+```bash
+uv sync --locked --extra dev
+uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
+```
+
+Training and the policy server need an NVIDIA GPU and Python 3.12 (vLLM's kernels need it):
+
+```bash
+uv sync --locked --extra dev --extra train --python 3.12
+```
+
+| Extra | For |
+|---|---|
+| `dev` | lint, type-check, tests: everything CI runs on a PR |
+| `data` | downloading and preparing the datasets |
+| `retrieval` | embedding, the FAISS index, the retrieval service, the NLI scorer |
+| `train` | vLLM, LoRA, TRL GRPO, Liger's fused loss |
+| `plot` | the frontier figure |
+
+`uv.lock` is the real pin.
+
+---
+
+## Reproduce
+
+Every command below is the one that produced a number in the report. Two servers have to be
+up for anything that runs the policy: the retrieval service on :8000 and vLLM on :8001.
+
+```bash
+# Data and index (CPU)
+scripts/00_prepare_data.sh                 # HotpotQA + 2Wiki + Musique + Bamboogle, splits, corpus
+scripts/01_build_index.sh                  # bge-small-en-v1.5, FAISS HNSW
+
+# The two servers
+python -m verisearch.cli serve-retrieval --index data/index/corpus --corpus data/processed/corpus.jsonl
+python -m verisearch.cli serve-policy      # base model plus every adapter under checkpoints/
+
+# Training: SFT baseline, then one GRPO run per lambda (9.5 to 12.5 h each on an RTX 3060)
+python -m verisearch.cli train-sample --per-file 1000 --out data/processed/train_sample_2000.jsonl \
+    --questions data/processed/hotpotqa_train.jsonl data/processed/2wikimultihopqa_train.jsonl
+python -m verisearch.train.sft --run results/raw/train_sample_2000/prompted_iterative \
+    --out checkpoints/sft --config configs/base.yaml --config configs/gpu_12gb.yaml
+PHASE=train scripts/04_sweep.sh                 # --resume continues a cut-off run
+
+# Evaluation: one context per test set, one eval-run per system
+python -m verisearch.cli eval-run --kind prompted_iterative \
+    --examples data/processed/test_in_dist_4000.jsonl \
+    --context results/raw/test_in_dist_4000/context.json \
+    --run-name test_in_dist_4000-prompted_iterative --out-dir results/raw/test_in_dist_4000/prompted_iterative \
+    --config configs/base.yaml configs/gpu_12gb.yaml
+PHASE=eval EXAMPLES=data/processed/test_in_dist_4000.jsonl \
+    CONTEXT=results/raw/test_in_dist_4000/context.json scripts/04_sweep.sh
+python -m verisearch.cli eval-compare --reference results/raw/test_in_dist_4000/prompted_iterative \
+    --candidate results/raw/test_in_dist_4000/trained
+FIGURE=results/figures/frontier.png scripts/04_sweep.sh
+
+# Serving: serve-api over the episode loop, then the load benchmark
+python -m verisearch.cli serve-api --model lambda_frontier-lam0.05 \
+    --checkpoint checkpoints/lambda_frontier-lam0.05
+scripts/05_serve_bench.sh
+```
+
+`writeup/report.md` section 12 has the full sequence, including how the test slices were drawn.
+
+---
+
+## Hardware
+
+Everything reported - data preparation, the index, training, every eval and the serving
+benchmark - ran on one machine:
+
+| | |
+|---|---|
+| GPU | NVIDIA GeForce RTX 3060, 12 GB (Ampere) |
+| RAM | 31 GB |
+| OS | Pop!_OS (Linux) |
+| Stack | torch 2.13.0+cu130, vLLM 0.27.0, TRL 1.13.0 |
+
+1.5B GRPO beside a colocated vLLM fits 12 GB only with four changes, none of which changes what
+is trained: bf16 weights, vLLM sleeping during the training step, TRL's fused (Liger) loss, and
+Python 3.12. `rl_method.md` ("Hardware this runs on") has the measurements. 3B does not fit
+without 4-bit, so the final policy is 1.5B, not the 3B PROJECT.md planned.
+
+Earlier machines, for the record: a 2 GB MX330 laptop that could not train at all, and a 16 GB
+RTX 5060 Ti used for the first smoke runs (October 2026).
+
+---
+
+## Layout
+
+```
+verisearch/
+  types.py         shared models, enums, protocols
+  config.py        Pydantic settings, layered YAML
+  env/             episode loop, parser, protocol and prompts
+  rewards/         correctness, faithfulness, cost, composition
+  train/           GRPO (TRL rollout_func), SFT baseline, token context
+  retrieval/       embedder, FAISS index, retrieval service and client
+  faithfulness/    NLI scorer, claim extraction
+  data/            datasets, splits, corpus
+  eval/            harness, baselines, metrics, comparisons, frontier, regression gate
+  serve/           policy server, load benchmark
+configs/           base.yaml, gpu_12gb.yaml, sweep_lambda.yaml, ...
+scripts/           00-05, the pipeline
+writeup/           report.md, rl_method.md, failure_cases.md
+spikes/            measurements behind design decisions
+```
+
+---
+
+## Engineering standards
+
+Enforced in CI. A PR that breaks one does not merge.
+
+- `mypy --strict` on the whole package. No bare `Any`.
+- `from __future__ import annotations` in every module (ruff `I002`).
+- Data crossing a module boundary is a Pydantic v2 model or a frozen dataclass, never a raw dict.
+- Reward functions are pure: no I/O, no globals, deterministic.
+- Coverage floor 80% (the unit suite covers 99%).
+- `tests/test_masking.py` is blocking: injected `<info>` tokens were not generated by the policy
+  and carry zero loss weight.
+- No number without a 95% bootstrap interval; `EvalReport` has no bare-float accuracy field.
+
+## Pipeline
+
+Jenkins, on the training PC.
+
+| Stage | Runs | Blocking |
+|---|---|---|
+| `lint` | `ruff check`, `ruff format --check` | every PR and `main` |
+| `typecheck` | `mypy --strict` | every PR and `main` |
+| `unit` | `pytest -m "not gpu and not integration"`, coverage gate | every PR and `main` |
+| `integration` | end-to-end on a fake retriever, CPU | every PR and `main` |
+| `smoke-train` | 5 GRPO steps on 1.5B | nightly on `main`, when switched on |
+| `eval-regression` | fixed 100-question dev set, F1 may not drop more than 2 points | nightly on `main`, when switched on |
+| `artifact` | coverage and test reports | `main` |
+
+The two nightly stages need the GPU and each has its own switch in Jenkins' global properties
+(`VERISEARCH_GPU_LABEL`, `VERISEARCH_NIGHTLY_SMOKE_TRAIN`, `VERISEARCH_NIGHTLY_EVAL_REGRESSION`),
+so neither can fire while a training run holds the card.
 
 ---
 
@@ -46,192 +237,8 @@ give an accuracy-vs-retrieval frontier — *how much accuracy does one more sear
 
 | Person | Role | Owns |
 |---|---|---|
-| Ayesha Siddika | Project lead, reviewer, merger | `retrieval/` `data/` `eval/` `serve/` `faithfulness/`, Jenkins, repo, report |
-| Tahsinul Haque Dhrubo | Research engineer | `env/` `rewards/` `train/`, `rl_method.md`, `failure_cases.md` |
-
-Trello board `VeriSearch` tracks all work. No card in `Ready` → no work.
-`main` is protected. Dhrubo opens PRs, Ayesha reviews and merges. Never self-merge.
-
----
-
-## Quickstart
-
-```bash
-uv venv --python 3.11
-uv pip install -e ".[dev]"
-```
-
-Check your machine:
-
-```bash
-python scripts/00_setup_check.py
-```
-
-Run the same gates Jenkins runs:
-
-```bash
-uv run ruff check . && uv run ruff format --check . && uv run mypy --strict verisearch/ && uv run pytest
-```
-
-Extras are split so the PR pipeline stays CPU-only and fast:
-
-| Extra | Install for | Who |
-|---|---|---|
-| `[dev]` | lint, typecheck, test — everything CI runs on a PR | both |
-| `[retrieval]` | building the FAISS index, embedding, NLI scorer | Ayesha |
-| `[train]` | vLLM rollouts, LoRA, GRPO | Dhrubo, GPU box only |
-
-`uv.lock` is the real pin. Commit it; both machines install from it.
-
----
-
-## Hardware report
-
-Generated by `scripts/00_setup_check.py` on **2026-10-12**, Ayesha's machine. Supersedes the
-2026-08-11 run, which could not read the card at all (`GPU is lost`). The card is readable now.
-The answer is worse than unknown.
-
-```
-OS               Windows 10 (AMD64)
-Python           3.11.9
-CPU cores        8
-RAM              15.7 GB
-Free disk        81.4 GB
-GPU 0            NVIDIA GeForce MX330, 2.0 GB, driver 511.69, compute capability 6.1
-torch            not installed
-
-[OK  ] python   3.11.9 (need >= 3.11)
-[FAIL] gpu      2.0 GB VRAM - below 8.0 GB, GRPO at group 8 will OOM
-[WARN] ram      15.7 GB - FAISS index build will be tight
-[WARN] disk     81.4 GB free - corpus + index + checkpoints want 200.0 GB
-[WARN] torch    not installed (expected at P0)
-
-RESULT: FAIL
-```
-
-### What this means
-
-**1. This machine cannot train. Three independent walls, one of them permanent.**
-
-| Wall | Measured | Required |
-|---|---|---|
-| VRAM | 2.0 GB | Qwen2.5-1.5B in bf16 is ~3.0 GB of weights alone — before activations, gradients, KV cache or the reference model |
-| Compute capability | 6.1 (Pascal) | bf16 needs ≥ 8.0 (Ampere); FlashAttention-2 needs ≥ 8.0 |
-| Driver | 511.69 (CUDA 11.6) | torch `cu121` wheels want ≥ 527 |
-
-The driver is a download. The dtype is a fallback to fp16. **2.0 GB is neither.** GRPO at
-`group_size: 8` holds eight concurrent rollouts with a context that grows every turn, plus
-LoRA gradients, plus a frozen reference model for the KL term. The gap is an order of
-magnitude, not a tuning parameter. 4-bit NF4, gradient checkpointing and `group_size: 2`
-together do not close it, and each one damages the experiment we are running.
-
-**No local training. This is settled by measurement, not preference.**
-
-**2. What this does not block.** Most of Ayesha's 70% is CPU work and starts today:
-
-| Component | Runs here? |
-|---|---|
-| `types.py`, `config.py`, CI, tests | Yes |
-| Corpus prep, chunking, dataset splits | Yes |
-| `bge-small` embedding of the corpus | Yes — slow (hours, batched), but it completes |
-| FAISS HNSW build and search | Yes — see RAM note below |
-| NLI faithfulness scoring (offline, batched) | Yes — slow, and it is offline by design |
-| Baselines 1, 2, 3 (no training) | Yes, against a hosted or small local model |
-| Fake `Retriever` / fake trajectories | Yes |
-| GRPO training, 1.5B or 3B | **No** |
-| Baseline 4 (SFT) | **No** |
-| vLLM serving | **No** — vLLM preallocates VRAM |
-
-Dhrubo's P1 spike (evaluating the three multi-turn RL routes) is also unblocked: it is a
-reading-and-API exercise, not a training run.
-
-**3. The GPU is an open decision, and it is the top project risk.** Options, cheapest first:
-
-| Option | Cost | Notes |
-|---|---|---|
-| Dhrubo's machine | Free | RTX 5060 Ti 16 GB (Blackwell, cc 12.0), driver 580.173.02, torch 2.13.0+cu130, `RESULT: PASS`. 1.5B at group 8 fits; 3B at bf16 does not alongside vLLM. The index, the NLI scorer, baselines, training, the sweep and serving all run here. |
-| Kaggle Notebooks | Free, 30 h/week | 2× T4 16 GB. Turing (7.5): fp16 only, no FA2. Enough for 1.5B. 12 h session cap and no persistent disk — needs checkpoint-to-cloud |
-| Rented GPU (Vast.ai / RunPod) | ~$0.3–0.5/h | 4090 24 GB or A40 48 GB. bf16 and FA2 both work. The four-run λ sweep on 3B is the real bill — estimate it before committing |
-| University cluster | Free if available | Worth one email. Queue latency is the risk |
-
-Decision owner: Ayesha. **Must close before P3 starts.** P1 and P2 do not depend on it.
-
-**4. RAM is tight but workable; disk decides the corpus.** 15.7 GB RAM against a 5M-passage
-abstracts corpus: 5M × 384 dims × 4 bytes ≈ 7.7 GB of vectors, plus HNSW graph overhead.
-It fits if the index is built in batches. A full paragraph dump (~20M passages, ≈ 32 GB of
-vectors) does not fit in either RAM or the 81.4 GB of free disk.
-
-**Corpus decision: HotpotQA Wikipedia abstracts.** Standard for multi-hop QA, aligned with
-the training data, and it fits the hardware. Recorded here rather than left open because
-there is no real alternative on this machine.
-
-**5. The check's own exit criterion changes.** The earlier version of this section said
-"RESULT must read PASS before P1 starts." That is wrong: the GPU gate belongs to whichever
-box runs training, not to the laptop that writes the library. `RESULT: FAIL` is the correct
-and permanent answer here. Re-run `00_setup_check.py` on the training box once option 3 is
-chosen, and record *that* report as the P3 gate.
----
-
-## Layout
-
-```
-verisearch/
-  types.py         shared models, enums, protocols   [SHARED, frozen after P1]
-  config.py        Pydantic settings                 [Ayesha]
-  env/             episode loop, parser, protocol    [Dhrubo]
-  rewards/         correctness, faithfulness, cost   [Dhrubo]
-  train/           GRPO, rollout, loss masking       [Dhrubo]
-  retrieval/       FAISS index, embedder, service    [Ayesha]
-  faithfulness/    NLI scorer, claim extraction      [Ayesha]
-  data/            datasets, splits, corpus          [Ayesha]
-  eval/            harness, baselines, metrics       [Ayesha]
-  serve/           vLLM serving, load benchmark      [Ayesha]
-```
-
-Each package's `__init__.py` names its owner. `tests/test_smoke.py` asserts the layout, so
-a rename that breaks the ownership split fails CI.
-
----
-
-## Engineering standards
-
-Enforced in CI. A PR violating any of these does not merge.
-
-- `mypy --strict` on the whole package. No bare `Any`.
-- `from __future__ import annotations` in every module — enforced by ruff `I002`.
-- Data crossing a module boundary is a Pydantic v2 model or a frozen dataclass, never a
-  raw dict.
-- Reward functions are pure: no I/O, no globals, deterministic.
-- Coverage floor 80%. Tightens to `rewards/`, `env/`, `eval/metrics/` at P2.
-- **`tests/test_masking.py` is mandatory and blocking** from P3. Injected `<info>` tokens
-  were not generated by the policy and must carry zero loss weight. Unmasked, the model
-  learns to predict its own retrieval results — invisible in training curves, and it
-  poisons every number downstream.
-
-## Pipeline
-
-| Stage | Command | Blocking |
-|---|---|---|
-| `lint` | `ruff check`, `ruff format --check` | yes |
-| `typecheck` | `mypy --strict verisearch/` | yes |
-| `unit` | `pytest -m "not gpu and not integration"`, coverage 80% | yes |
-| `integration` | 5-question end-to-end, fake retriever, CPU | yes |
-| `smoke-train` | 5 GRPO steps on 1.5B, asserts loss finite | nightly, `main` |
-| `eval-regression` | fixed 100-example eval, F1 must not drop > 2 pts | nightly, `main` |
-| `artifact` | publish coverage + eval report | `main` only |
-
-Red pipeline blocks review. A red `main` is the top priority for both people.
-
-Nightly stages are guarded on `scripts/02_train.sh` and `scripts/03_eval.sh` existing, so
-they skip cleanly until P3 lands them.
-
----
-
-## Results
-
-Empty until P4. Will contain: the λ frontier plot, a baseline comparison table with 95%
-bootstrap CIs, unsupported-claim rates, average searches per question, serving throughput
-at concurrency 1/8/32, and links to every W&B run behind those numbers.
+| Ayesha Siddika | project lead | retrieval, data, eval, serving, faithfulness, CI, the training runs, the report |
+| Tahsinul Haque Dhrubo | research engineer, to October 2026 | episode loop, parser, rewards, the GRPO loop and masking, `rl_method.md` |
 
 ## License
 

@@ -118,6 +118,18 @@ class Frontier(BaseModel):
         excluded = self.excluded_names
         return tuple(point for point in self.points if point.run_name not in excluded)
 
+    @property
+    def curve(self) -> tuple[FrontierPoint, ...]:
+        """The non-dominated points in the order the figure's line joins them:
+        fewest searches first.
+
+        Lambda order is the same order only when every rise in lambda bought
+        fewer searches. When it did not - the sweep of 2026-12-27, where λ=0
+        searched less than λ=0.02 - a line in lambda order doubles back on
+        itself and draws a curve no point on it supports.
+        """
+        return tuple(sorted(self.on_frontier, key=lambda point: point.searches.point))
+
 
 def _ordered(points: Sequence[FrontierPoint]) -> tuple[FrontierPoint, ...]:
     """Sort by lambda and refuse a duplicate.
@@ -479,7 +491,7 @@ def plot_frontier(  # pragma: no cover - matplotlib is in the [plot] extra
             label=point.label if on_frontier else f"{point.label} (dominated)",
         )
 
-    on_curve = frontier.on_frontier
+    on_curve = frontier.curve
     if len(on_curve) > 1:
         axes.plot(
             [p.searches.point for p in on_curve],
