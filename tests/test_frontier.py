@@ -195,6 +195,23 @@ def test_a_point_beaten_on_both_axes_is_marked_dominated() -> None:
     assert len(frontier.points) == 4
 
 
+def test_the_curve_joins_the_frontier_by_searches_not_by_lambda() -> None:
+    """λ=0 searching less than λ=0.02 leaves all four non-dominated but out of
+    order. The line through them has to run left to right, or it doubles back."""
+    points, _ = sweep_reports((0.38, 0.40, 0.37, 0.35), (1.32, 1.55, 1.03, 1.02))
+    frontier = pareto_frontier(points)
+
+    assert [p.lambda_value for p in frontier.on_frontier] == [0.0, 0.02, 0.05, 0.1]
+    assert [p.lambda_value for p in frontier.curve] == [0.1, 0.05, 0.0, 0.02]
+
+
+def test_the_curve_leaves_dominated_points_out() -> None:
+    points, _ = sweep_reports((0.62, 0.50, 0.57, 0.52), (3.4, 2.8, 2.1, 1.3))
+    frontier = pareto_frontier(points)
+
+    assert [p.lambda_value for p in frontier.curve] == [0.1, 0.05, 0.0]
+
+
 def test_dominance_inside_the_intervals_is_reported_as_contested() -> None:
     """A point is not beaten if the intervals overlap on both axes. Dropping it
     would present a conclusion the data does not carry.
