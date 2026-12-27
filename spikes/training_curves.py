@@ -91,7 +91,7 @@ def export(checkpoints: Path, out: Path) -> None:
         if numbers != list(range(1, len(numbers) + 1)):
             raise SystemExit(f"{state_path}: steps are not 1..N without gaps")
         with (out / f"{run}.csv").open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle)
+            writer = csv.writer(handle, lineterminator="\n")
             writer.writerow(["step", *GRPO_COLUMNS])
             for entry in steps:
                 # Six significant figures: the logs carry float32 noise past that,
@@ -108,7 +108,7 @@ def export(checkpoints: Path, out: Path) -> None:
     for loss, grad_norm, learning_rate, epoch in _SFT_STEP.findall(log):
         seen.setdefault(epoch, (loss, grad_norm, learning_rate))
     with (out / "sft.csv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
+        writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(["step", "loss", "grad_norm", "learning_rate", "epoch"])
         for step, (epoch, row) in enumerate(seen.items(), start=1):
             writer.writerow([step, *row, epoch])
