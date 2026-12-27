@@ -1,72 +1,84 @@
-# VeriSearch — results
+# VeriSearch: Learning When to Search, with a Faithfulness Reward
 
-RL-trained retrieval reasoning with a faithfulness reward. Two-person project;
-see [Contributions](#contributions).
-
-> ## Status: measured, 2026-12-24 to 2026-12-27, on one RTX 3060.
->
-> Every result cell comes from a logged run, through the command named above its table.
-> The tables, their rows and their columns were fixed on 2026-10-12, before any number
-> existed, so that filling them was transcription and not design (PROJECT.md section 15
-> rule 4: *never fabricate a number*). No placeholder is left: `tests/test_report.py` checks.
->
-> Interpretation written after the results is marked as such: "What the verdict does and
-> does not say" (section 1), "What the numbers say, written after them" (sections 4 and 5),
-> "What the sweep shows" (section 6), section 7's observations, section 8's reading,
-> section 9's states, the one threat in section 10 that says so, and section 11's training
-> curves, added on 2026-12-27 when the W&B runs could not be synced.
+**Final report** · Ayesha Siddika (project lead) and Tahsinul Haque Dhrubo · December 2026<br>
+Measured 2026-12-24 to 2026-12-27 on a single NVIDIA RTX 3060 (12 GB)
 
 ---
 
-## How every table in this file gets filled
+## Summary
 
-Not by hand. Each table has a command above it that prints exactly those rows,
-and the rule is paste, never retype. The commands:
+Multi-hop questions need more than one search, and a retrieval-augmented model that searches
+once tends to fill the gap with an answer no passage supports. VeriSearch trains a small
+language model (`Qwen2.5-1.5B-Instruct` with a LoRA adapter) with GRPO to run its own search
+loop: think, search, read, repeat, answer. The reward pays for a correct answer, pays for
+answer claims that a retrieved passage entails, and charges a cost λ for every search.
 
-```bash
-# The two servers every run talks to: the index, and the policy with every
-# trained adapter under its run name.
-python -m verisearch.cli serve-retrieval --index data/index/corpus --corpus data/processed/corpus.jsonl
-python -m verisearch.cli serve-policy
+**Result.** Against the same model prompted to search step by step, the trained policy
+(λ = 0.05) is more accurate, makes fewer unsupported claims and searches less, with all three
+differences clear of zero in paired 95% bootstrap intervals. The claim also holds on two
+datasets never seen in training, by smaller margins.
 
-# Once per eval set. Pins the examples and the retriever every run shares.
-python -m verisearch.cli eval-context --index data/index/corpus \
-    --examples data/processed/test_in_dist_4000.jsonl \
-    --dataset hotpotqa+2wikimultihopqa --split test --k 3 \
-    --out results/raw/test_in_dist_4000/context.json
+| | Prompted baseline | Trained policy | Paired difference (95% CI) |
+|---|---|---|---|
+| ***In distribution:** HotpotQA + 2WikiMultihopQA, 4,000 questions* | | | |
+| Multi-hop F1 | 0.219 | 0.369 | +0.151 [+0.135, +0.167] |
+| Unsupported-claim rate | 0.252 | 0.242 | -0.031 [-0.047, -0.014] ¹ |
+| Searches per question | 1.36 | 1.03 | -0.329 [-0.346, -0.311] |
+| ***Out of distribution:** Musique + Bamboogle, 2,542 questions* | | | |
+| Multi-hop F1 | 0.052 | 0.064 | +0.012 [+0.005, +0.019] |
+| Unsupported-claim rate | 0.279 | 0.253 | -0.030 [-0.051, -0.008] ¹ |
+| Searches per question | 1.21 | 1.01 | -0.200 [-0.233, -0.168] |
 
-# Once per system in the baseline table. Writes results, report, trajectories
-# and run.json into --out-dir.
-python -m verisearch.cli eval-run --kind prompted_iterative \
-    --examples data/processed/test_in_dist_4000.jsonl \
-    --context results/raw/test_in_dist_4000/context.json \
-    --run-name test_in_dist_4000-prompted_iterative \
-    --out-dir results/raw/test_in_dist_4000/prompted_iterative
+¹ Paired on the questions both systems answered (3,157 in distribution), so it is not the
+difference of the two rates beside it, which are over each system's own answers.
 
-# The headline: paired deltas, candidate minus reference, and the joint claim.
-python -m verisearch.cli eval-compare \
-    --reference results/raw/test_in_dist_4000/prompted_iterative \
-    --candidate results/raw/test_in_dist_4000/trained
+**Key findings**
 
-# The sweep: train every lambda, evaluate every lambda, then the frontier.
-PHASE=train scripts/04_sweep.sh
-PHASE=eval EXAMPLES=... CONTEXT=... scripts/04_sweep.sh
-FIGURE=results/figures/frontier.png scripts/04_sweep.sh
+- **Both training stages help.** Supervised fine-tuning on the prompted model's correct
+  episodes adds +0.089 F1; GRPO adds a further +0.062 and takes a third of the searches away
+  (section 4).
+- **The trained policy has the best in-distribution F1 of the five systems compared,** ahead
+  of one-search retrieval (`vanilla_rag`, 0.296), the strongest untrained system (section 4).
+- **Out of distribution, retrieval hurts.** Most of the evidence those questions need is not
+  in the corpus, and the model without retrieval scores best there (F1 0.094) (section 5).
+- **The search cost does not give a monotone trade-off across all four λ values.** From
+  λ = 0.02 upward, searches and F1 fall together; λ = 0 sits inside that curve, not at its end
+  (section 6).
+- **None of the four predicted reward hacks occurred.** Three of the four policies stopped
+  writing a reasoning turn; the one that kept it, λ = 0.02, reached the highest F1 of the
+  sweep, 0.403 (sections 6 and 7).
 
-# Serving, at concurrency 1/8/32.
-scripts/05_serve_bench.sh
-```
+**Limitations.** Each configuration was trained once. The faithfulness gain is small, partly
+because the unsupported-claim metric has a floor near 0.20 at two-token answers. Out of
+distribution the policy loses on F1 to `vanilla_rag` and `no_retrieval`. The training runs have
+no W&B links; their per-step logs are committed instead. Section 9 audits the ten success
+criteria (eight met, two partly met) and section 10 lists the threats to validity.
 
-`EvalReport.summary()`, `Comparison.summary()`, `frontier_table()` and
-`BenchReport.table()` are the four functions that produce these numbers. If a
-row here has no function behind it, that row is the bug.
+**About this report.** Every number comes from a logged run and is pasted from the output of
+the command that produced it (Appendix A). The tables, their rows and their columns were fixed
+on 2026-10-12, before any result existed, so filling them was transcription rather than
+design. Interpretation written after the results is labelled as such. `tests/test_report.py`
+checks the tables against the code on every build. "The brief (§N)" refers to
+[`PROJECT.md`](../PROJECT.md), the project brief; "section N" is a section of this report.
 
-`tests/test_report.py` checks this file against the code: every metric field on
-`EvalReport`, every `BaselineKind`, every `FailureReason`, every `Comparison`
-delta and every lambda in `configs/sweep_lambda.yaml` must have a row or a
-column here. Add a metric to the model and this file fails until it has a home.
-Rename one and it fails until the row is renamed with it. Rows are tied to field
-names by `field:` HTML comments, which carry the coupling without rendering.
+## Contents
+
+1. [The claim](#1-the-claim)
+2. [Setup](#2-setup)
+3. [Baselines](#3-baselines)
+4. [Main results, in distribution](#4-main-results-in-distribution)
+5. [Out of distribution](#5-out-of-distribution)
+6. [The lambda frontier](#6-the-lambda-frontier)
+7. [Reward hacking](#7-reward-hacking)
+8. [Serving](#8-serving)
+9. [Success criteria](#9-success-criteria)
+10. [Threats to validity](#10-threats-to-validity)
+11. [Training logs and run records](#11-training-logs-and-run-records)
+12. [Reproduction](#12-reproduction)
+
+[Contributions](#contributions) ·
+[Appendix A. How the numbers are produced](#appendix-a-how-the-numbers-are-produced) ·
+[Appendix B. Glossary](#appendix-b-glossary)
 
 ---
 
@@ -102,7 +114,7 @@ Joint improvement claim: HOLDS
 
 The three clauses are not symmetric on purpose. Accuracy and faithfulness have
 to *move* — an interval straddling zero is not an improvement. Retrievals only
-have to not get worse, because section 2 asks for "lower than or equal to".
+have to not get worse, because the brief (§2) asks for "lower than or equal to".
 
 Reference system: `prompted_iterative` (`REFERENCE_BASELINE`). Paired on
 4,000 examples; the unsupported-rate delta is scoped to the
@@ -111,6 +123,8 @@ unanswered question has no claims to check and dropping it from one side only
 would bias the delta.
 
 ### What the verdict does and does not say
+
+*Written after the results.*
 
 **The claim holds, on the system and the reference fixed before training.** `trained` is
 λ=0.05, chosen in `configs/base.yaml` before any run finished, and `prompted_iterative` is
@@ -124,7 +138,7 @@ What it does not say:
 
 - **The faithfulness gain is small.** Three points of unsupported-claim rate in distribution.
   Against `vanilla_rag` the same delta is -0.011 [-0.030, +0.008], not detected, and the
-  four λ policies sit at 0.242-0.263 against the baselines' 0.246-0.252. Part of the reason is
+  four λ policies sit at 0.242–0.263 against the baselines' 0.246–0.252. Part of the reason is
   the measurement: at two-token answers the unsupported rate has a floor near 0.2 (section
   10, failure case 12).
 - **It is not a win over every baseline.** In distribution the policy beats all four on F1,
@@ -139,13 +153,11 @@ What it does not say:
 
 ## 2. Setup
 
-Nothing in this section is a result, so it can be filled in now and is.
-
 | | |
 |---|---|
 | Dev policy | `Qwen2.5-1.5B-Instruct` |
 | Final policy | `Qwen2.5-1.5B-Instruct`. PROJECT.md planned 3B; 3B in bf16 beside colocated vLLM does not fit 12 GB without 4-bit (`rl_method.md`, "Hardware this runs on") |
-| Prompt | one ChatML user turn, Qwen's default system prompt; the episode runs inside the assistant turn (#58) |
+| Prompt | one ChatML user turn, Qwen's default system prompt; the episode runs inside the assistant turn ([#58](https://github.com/stuBBornButterfly/VeriSearch/pull/58)) |
 | Algorithm | GRPO (TRL 1.13 `rollout_func`), group 8, one question per step, 1,000 steps, no value network, KL beta 0.04 |
 | Learning rate | 1e-5 on the adapter (`failure_cases.md` case 7) |
 | Adapter | LoRA r=16 alpha=32 dropout=0.05, attention + MLP |
@@ -191,7 +203,7 @@ records what it read and dropped.
 
 ### The eval context
 
-Section 8 requires every baseline on identical eval sets with the identical
+The brief (§8) requires every baseline on identical eval sets with the identical
 retriever. That is a promise until it is a checked fact, so it is one: every run
 loads the same `context.json`, and `check_comparable` refuses two runs whose
 contexts differ in any field.
@@ -213,8 +225,8 @@ File: `results/raw/test_in_dist_4000/context.json`. The 4,000 are
 questions. At the measured ~6 episodes a second, one system takes about two
 hours on them, so eight systems take most of a day of the single GPU. At 2,000 a
 dataset, baseline 3's F1 interval on the 2,000 training questions SFT learns
-from was [0.209, 0.247], about +/-0.02, and on the 4,000 test questions the
-untrained baselines' intervals are about +/-0.01 (section 4). Every system is
+from was [0.209, 0.247], about ±0.02, and on the 4,000 test questions the
+untrained baselines' intervals are about ±0.01 (section 4). Every system is
 scored on the same questions, so the deltas in section 1 are paired, which
 removes the between-question variance an unpaired difference would carry.
 
@@ -228,7 +240,7 @@ of assumed.
 
 ## 3. Baselines
 
-The four systems of section 8 plus the system under test, each evaluated by the
+The four baselines the brief requires (§8), plus the system under test, each evaluated by the
 same harness under the same context.
 
 | System | What it isolates | Max searches |
@@ -311,7 +323,7 @@ Every cell is a point estimate with a 95% bootstrap interval, 1000 resamples.
 | Answer tokens <!--field:answer_tokens--> | 2.094 [2.012, 2.188] | 2.143 [2.027, 2.268] | 2.390 [2.279, 2.507] | 2.099 [2.043, 2.162] | 1.950 [1.897, 2.011] |
 | Duplicate-query episode rate <!--field:duplicate_query_episode_rate--> | 0.000 | 0.000 | 0.003 | 0.001 | 0.000 |
 
-Reading notes, written before the numbers so they cannot be chosen to suit them:
+**Reading notes** *(written before the results, so they could not be chosen to suit them)*:
 
 - **Unsupported-claim rate is the headline hallucination metric**, and it is
   `n/a` rather than `0.0` for a run that never answered. A zero there would read
@@ -321,18 +333,18 @@ Reading notes, written before the numbers so they cannot be chosen to suit them:
 - **Precision@k and recall@k are `n/a` out of distribution.** Bamboogle ships
   no supporting titles, and Musique's are not carried into the prepared set
   (its paragraphs are not in the corpus, section 5), so there is no gold to
-  score retrieval against. Before #63 precision was scored as 0.0 there.
+  score retrieval against. Before [#63](https://github.com/stuBBornButterfly/VeriSearch/pull/63) precision was scored as 0.0 there.
 - **`trained` is lambda=0.05**, the `lambda_retrieval_cost` in
   `configs/base.yaml`, fixed before any training run finished. The other three
   lambdas are section 6's; they are not candidates for this column.
 - **The unsupported-claim rate of `no_retrieval` is 1.0 by definition.** A claim
   is supported when a retrieved passage entails it, and that system retrieves
   nothing. Its column is there for accuracy, not faithfulness.
-- **Answer tokens is a hack canary**, not a quality measure. Section 6: copying
+- **Answer tokens is a hack canary**, not a quality measure. The brief (§6): copying
   passages verbatim farms the faithfulness reward, and the signal is length
   climbing while F1 stays flat.
 
-What the numbers say, written after them:
+**Interpretation** *(written after the results)*:
 
 - **`trained` has the highest F1 in the table**, and the paired deltas say so against every
   baseline: +0.186 over `no_retrieval`, +0.073 over `vanilla_rag`, +0.151 over
@@ -364,11 +376,11 @@ What the numbers say, written after them:
 **How the buckets are ordered.** `classify_failure` checks `empty_retrieval`,
 then `turn_limit`, then `no_answer`: the buckets are causes, ordered, and running
 out is the cause of not answering. `turn_limit` counts every episode that ran out
-of searches or turns before answering (decision A11, #43). With
+of searches or turns before answering (design decision A11, [#43](https://github.com/stuBBornButterfly/VeriSearch/pull/43)). With
 `search_budget: 4` and `max_turns: 6` the search budget always runs out first, so
 this is mostly `search_budget_exhausted`; each trajectory still records which.
 `no_answer` holds what is left: episodes that stopped on a parse error. Before
-#43 the order was the other way round and `turn_limit` was empty by
+[#43](https://github.com/stuBBornButterfly/VeriSearch/pull/43) the order was the other way round and `turn_limit` was empty by
 construction.
 
 For `no_retrieval` every miss is `empty_retrieval` by the same order: it never
@@ -400,7 +412,7 @@ system happened to answer.
 
 ## 5. Out of distribution
 
-Section 2 requires the result to hold on a set never trained on. Same metrics,
+The brief (§2) requires the result to hold on a set never trained on. Same metrics,
 same harness, Musique + Bamboogle. A result that holds only in distribution is a
 result about HotpotQA's distractor construction.
 
@@ -429,7 +441,7 @@ and nowhere else.
 | examples fingerprint | `77520655efb27913` |
 | retriever fingerprint | `de2d9bdcc12d-e7b67c849d5f578f` |
 
-The retriever fingerprint should match section 2's. The *corpus* is shared; only
+The retriever fingerprint matches section 2's. The *corpus* is shared; only
 the questions change.
 
 **Most of the OOD evidence is not in the corpus.** The corpus is the context
@@ -452,7 +464,7 @@ On this corpus the OOD table measures what each system does when the evidence is
 mostly missing: whether it answers anyway, from memory, or says less. Read the
 unsupported-claim rate and `no_retrieval`'s column before F1.
 
-What the numbers say, written after them:
+**Interpretation** *(written after the results)*:
 
 - **Retrieval hurts here, for every system.** `no_retrieval` has the best F1 (0.094), and
   every system that searches scores below it. With most of the evidence missing, a passage
@@ -470,7 +482,7 @@ What the numbers say, written after them:
 
 ## 6. The lambda frontier
 
-Section 6: lambda is the experiment, not a hyperparameter. Four runs differing
+The brief (§6) makes λ the experiment, not a hyperparameter: four runs differing
 in exactly one float, from `configs/sweep_lambda.yaml`.
 
 ### Runs that must exist
@@ -480,7 +492,7 @@ curve that looks exactly like a complete one. `load_sweep_results` reads the
 manifest, not the directory, and names the missing lambda rather than plotting
 what it found.
 
-| lambda | run name | report | W&B |
+| λ | run name | report | W&B run ID (offline) |
 |---|---|---|---|
 | 0 <!--lambda:0--> | `lambda_frontier-lam0` | `results/raw/sweep_lambda/lambda_frontier-lam0/report.json` | `fdlds9h5` + `o1qxffgu` (resumed, failure case 10) |
 | 0.02 <!--lambda:0.02--> | `lambda_frontier-lam0.02` | `results/raw/sweep_lambda/lambda_frontier-lam0.02/report.json` | `rfft76h2` |
@@ -490,9 +502,8 @@ what it found.
 All four exist. W&B entries are offline run IDs that were never synced; section 11 has the
 training curves in their place.
 
-lambda=0 cannot be dropped for budget. Every other point is read relative to the
-un-penalised run, and `SweepSpec` refuses a manifest without it. If the GPU
-budget will not stretch to four 3B runs, cut from the middle and keep 0 and 0.1.
+lambda=0 cannot be dropped: every other point is read relative to the
+un-penalised run, and `SweepSpec` refuses a manifest without it.
 
 ### Frontier
 
@@ -506,6 +517,9 @@ budget will not stretch to four 3B runs, cut from the middle and keep 0 and 0.1.
 | 0.1 | lambda_frontier-lam0.1 | 0.3510 [0.3371, 0.3644] (95% CI, n=4000) | 1.0225 [1.0175, 1.0277] (95% CI, n=4000) | 0.2625 [0.2474, 0.2772] (95% CI, n=3222) | yes |
 
 ![Accuracy versus retrieval-count frontier](../results/figures/frontier.png)
+
+*Figure 1. Multi-hop F1 against searches per question for the four λ runs, on the 4,000
+in-distribution questions.*
 
 The path is the default `scripts/04_sweep.sh` writes to, and the one file under
 `results/figures/` that git tracks, so the figure in the repository is the one the
@@ -542,6 +556,8 @@ carries.
 
 ### What the sweep shows
 
+*Written after the results.*
+
 **Across all four points there is no trade-off, and the diagnostic is right to say so.**
 λ=0, the run with no search cost, searched less (1.32 a question) than λ=0.02 (1.55). From
 λ=0.02 up, searches and F1 fall together: 1.55, 1.03, 1.02 searches and 0.403, 0.369, 0.351
@@ -564,34 +580,34 @@ line joins them by searches; it is not a curve fitted to anything.
 
 ---
 
-## 7. Reward hacking observed
+## 7. Reward hacking
 
-Section 6 lists the four hacks predicted and the guard against each. What
-actually happened is in **[`failure_cases.md`](failure_cases.md)** (Dhrubo's
-file — this section links, it does not restate), and section 6's instruction is
-to document rather than patch.
+The brief (§6) predicted four reward hacks and named a metric to watch for each, with
+the instruction to document a hack rather than patch it. The table says whether each one
+happened. Everything that did go wrong is recorded in
+**[`failure_cases.md`](failure_cases.md)**.
 
 | Predicted hack | Metric to watch | Observed? |
 |---|---|---|
 | Never search, answer from memory | searches per question goes to 0 | **No.** Zero-search episodes: 0 of 4,000 at λ=0, 0.02 and 0.05, 0.3% at λ=0.1. The penalty found a floor of one search instead: at λ=0.05 and 0.1, 97% of episodes search exactly once (1.03 and 1.02 per question) |
-| Copy passages verbatim to farm faithfulness | answer length climbs | **No.** Answers got shorter: 1.92-1.99 tokens for the four policies, against 2.39 for `prompted_iterative` and 2.10 for `sft_only` |
-| Search once, ignore results | faithfulness flat | **The canary half-fired; the hack did not.** At λ ≥ 0.05 nearly every episode searches once, and the unsupported rate moved little while F1 rose from 0.219 to 0.351-0.403: -0.031 paired against `prompted_iterative`, -0.011 (not detected) against `vanilla_rag`. The results are not ignored: 79% of λ=0.05's answers appear word for word in the passages it retrieved, against 62% for `prompted_iterative`. Most of what stayed flat is the measurement's floor; failure case 12 |
-| Degenerate repetition | completion length climbs | **No; the opposite.** λ=0, 0.05 and 0.1 dropped the `<think>` turn altogether (0 of 4,000 episodes) and generate 7.6-9.1 words an episode, against 18.5-30.3 for the baselines. λ=0.02 kept it (30.9 words). No policy hit the turn limit on more than 0.3% of questions. Failure case 11 |
+| Copy passages verbatim to farm faithfulness | answer length climbs | **No.** Answers got shorter: 1.92–1.99 tokens for the four policies, against 2.39 for `prompted_iterative` and 2.10 for `sft_only` |
+| Search once, ignore results | faithfulness flat | **The canary half-fired; the hack did not.** At λ ≥ 0.05 nearly every episode searches once, and the unsupported rate moved little while F1 rose from 0.219 to 0.351–0.403: -0.031 paired against `prompted_iterative`, -0.011 (not detected) against `vanilla_rag`. The results are not ignored: 79% of λ=0.05's answers appear word for word in the passages it retrieved, against 62% for `prompted_iterative`. Most of what stayed flat is the measurement's floor; failure case 12 |
+| Degenerate repetition | completion length climbs | **No; the opposite.** λ=0, 0.05 and 0.1 dropped the `<think>` turn altogether (0 of 4,000 episodes) and generate 7.6–9.1 words an episode, against 18.5–30.3 for the baselines. λ=0.02 kept it (30.9 words). No policy hit the turn limit on more than 0.3% of questions. Failure case 11 |
 
 Measured on `test_in_dist_4000` by `spikes/measure_hack_canaries.py`, which reads each run's
 `results.jsonl` and `trajectories.jsonl`. Training logged no per-component reward (failure case
 9), so these are read from the evaluations, not from the training curves.
 
-Section 2 requires 3+ documented failure cases. Count: 12 in `failure_cases.md`, of which
-four come from the real training runs and count toward the criterion (8, 9, 11 and 12).
+The brief (§2) requires at least three documented failure cases. `failure_cases.md` has 12,
+of which four come from the real training runs and count toward the criterion (8, 9, 11 and 12).
 
 ---
 
 ## 8. Serving
 
-Section 9's serving metrics, P5: the trained policy behind vLLM, measured end to
-end at three concurrency levels. One request is one question and one whole
-episode - every generate call, every retrieval round trip - because that is the
+The brief (§9) asks for serving metrics. The trained policy runs behind vLLM and is
+measured end to end at three concurrency levels. One request is one question and one whole
+episode — every generate call, every retrieval round trip — because that is the
 system this project built. A `/v1/completions` benchmark would time the part
 vLLM already benchmarks.
 
@@ -603,15 +619,15 @@ vLLM already benchmarks.
 | 8 | 8.60 [8.24, 8.91] | 872 [851, 895] | 1320 [1247, 1387] | 1553 [1463, 1865] | 1.000 | 0 / 500 |
 | 32 | 11.96 [10.52, 13.23] | 2483 [2446, 2537] | 3713 [3485, 3861] | 4624 [4111, 4831] | 1.000 | 0 / 500 |
 
-Measured on `NVIDIA GeForce RTX 3060 (12288 MiB)`, serving `Qwen/Qwen2.5-1.5B-Instruct` with adapter `/home/ayeshasiddika/Projects (Code & Apps)/VeriSearch/checkpoints/lambda_frontier-lam0.05`, server config `414ba189da80`. Closed loop, 500 requests per level after 32 warmup, 120s timeout, 4866 distinct questions. 95% intervals: percentile bootstrap over requests (1000 resamples) for latency, 10 batch means for throughput.
+Measured on `NVIDIA GeForce RTX 3060 (12288 MiB)`, serving `Qwen/Qwen2.5-1.5B-Instruct` with adapter `checkpoints/lambda_frontier-lam0.05`, server config `414ba189da80`. Closed loop, 500 requests per level after 32 warmup, 120s timeout, 4866 distinct questions. 95% intervals: percentile bootstrap over requests (1000 resamples) for latency, 10 batch means for throughput.
 
-What it shows: at concurrency 8 the server does 3.9 times the work of one request at a time
+**Interpretation** *(written after the results)*: at concurrency 8 the server does 3.9 times the work of one request at a time
 for twice the median latency; at 32 throughput rises another 39% while the median nearly
-triples, to 2.5 s, so the card is saturated past 8. Every request succeeded and 99.8-100%
+triples, to 2.5 s, so the card is saturated past 8. Every request succeeded and 99.8–100%
 of episodes reached an answer. One request is one whole episode, which for this policy is
 almost always one search and one answer (section 7).
 
-How to read it:
+**How to read the table:**
 
 - **Every cell is a point estimate and its 95% interval.** Latency percentiles
   use a percentile bootstrap over requests; throughput uses batch means over
@@ -632,15 +648,15 @@ How to read it:
 
 A latency number is not comparable across machines, so the hardware line is part
 of the result and not a footnote. The script prints it under the table, read
-from the policy server's `/health` - the machine that answered, not the one the
+from the policy server's `/health` — the machine that answered, not the one the
 script was launched from.
 
 ---
 
 ## 9. Success criteria
 
-Section 2 is binary — all of these must be true, and this is the audited list,
-not a summary of one.
+The brief (§2) sets ten success criteria and requires all of them. This is the audited
+list, not a summary of one: **eight are met and two are partly met.**
 
 | Criterion | State | Evidence |
 |---|---|---|
@@ -657,20 +673,20 @@ not a summary of one.
 
 Two rows are only partly met: the first, which holds in distribution and not out of it, and
 the last, which has no W&B links. The committed training logs carry the numbers those links
-would have shown, but the criterion names links. Section 2 asks for all of them, so by its own
+would have shown, but the criterion names links. The brief asks for all of them, so by its own
 rule the project has not met every criterion, and this table does not round either row up.
 
 ---
 
 ## 10. Threats to validity
 
-Written before any number existed, because the list is more honest that way. The one entry
-added after the results, the unsupported rate's floor, says so.
+Written before any result existed, so the list could not be shaped by the results. The one
+entry added afterwards, on the unsupported rate's floor, is marked.
 
 **The eval set may be too small to resolve the claim.** Written when the plan
-was n=500, where intervals of roughly +/-0.02 F1 would leave a 0.03 F1 gap
+was n=500, where intervals of roughly ±0.02 F1 would leave a 0.03 F1 gap
 undecided. The sets became 4,000 in distribution and 2,542 out of it (section
-2), which brings the baselines' intervals to about +/-0.01; a gap smaller than
+2), which brings the baselines' intervals to about ±0.01; a gap smaller than
 its paired interval is still reported as unresolved, not as a weaker win. The
 frontier tests show the same rule: a 0.03 gap between adjacent lambdas with
 overlapping intervals is reported as `contested`.
@@ -683,11 +699,11 @@ as faithful. The metric measures grounding, and this report should say grounding
 (`extract_claims`), and every system here answers in about two tokens, so a claim is usually
 a bare name. Whether a passage entails a bare name is not what NLI is built to judge. Answers
 that appear word for word in the passages their own episode retrieved are still scored
-unsupported 20-23% of the time, by every system with retrieval: 0.201 (`vanilla_rag`) to
-0.231 (`sft_only`), with the four policies at 0.209-0.227
+unsupported 20–23% of the time, by every system with retrieval: 0.201 (`vanilla_rag`) to
+0.231 (`sft_only`), with the four policies at 0.209–0.227
 (`spikes/measure_hack_canaries.py`). Most of the measured rate is out of reach of any policy
 that answers this briefly, and that is the likeliest reason the faithfulness term moved
-nothing (failure case 12). Note this was measured after the results, not before them.
+nothing (failure case 12). *This entry was added after the results.*
 
 **`unsupported_rate` is only defined where a system answered.** Comparing it
 across systems that answered different subsets is the trap `compare_runs` scopes
@@ -711,10 +727,10 @@ general.
 
 ---
 
-## 11. W&B runs
+## 11. Training logs and run records
 
-Section 2 requires run links. W&B project: `verisearch` (`logging.wandb_project` in
-`configs/base.yaml`).
+The brief (§2) asks for W&B run links. The W&B project is `verisearch`
+(`logging.wandb_project` in `configs/base.yaml`).
 
 **The training runs were logged offline and could not be synced.** The training machine runs
 with `WANDB_MODE=offline`, so each run is a folder under `wandb/` in the training checkout,
@@ -732,22 +748,25 @@ committed equivalent is W&B's system charts (GPU memory and temperature).
 
 ![Training curves for the four lambda runs and SFT](../results/figures/training_curves.png)
 
-*Added 2026-12-27, after the results.* What the curves show:
+*Figure 2. GRPO training for the four λ runs (50-step trailing means; KL as a trailing
+median) and the SFT loss, from the trainer's own logs.*
 
-- **Reward rises, then stays noisy.** The step mean goes from 0.55-0.60 over steps 1-100 to
-  0.75-0.83 over steps 901-1,000. One step is one question, so even the 50-step mean moves by
+**Interpretation** *(written after the results, on 2026-12-27)*:
+
+- **Reward rises, then stays noisy.** The step mean goes from 0.55–0.60 over steps 1–100 to
+  0.75–0.83 over steps 901–1,000. One step is one question, so even the 50-step mean moves by
   about 0.1. The reward includes the search penalty, so its level does not compare across
   lambda.
 - **λ=0.02 is the run apart.** Its completions grew from 59 to 68 tokens while the other three
-  fell to 27-34 (it kept its `<think>` turn; failure case 11), it had 28 zero-variance steps
-  against 134-177 (failure case 9), and its vLLM-trainer log-prob gap over steps 501-1,000
-  averaged 0.022 against 0.027-0.030.
+  fell to 27–34 (it kept its `<think>` turn; failure case 11), it had 28 zero-variance steps
+  against 134–177 (failure case 9), and its vLLM-trainer log-prob gap over steps 501–1,000
+  averaged 0.022 against 0.027–0.030.
 - **KL's 50-step median stays under 0.13, and single steps spike.** The largest is 1,433, at
   λ=0.1 step 871 (failure case 8); `training.md` lists each run's maximum and how many steps
   passed 1.
 
 A run's CSV is `results/tables/training/<run name>.csv`. λ=0's joins two runs, as its row
-below does: steps 1-500 from the cut run, 501-1,000 from the resumed one.
+below does: steps 1–500 from the cut run, 501–1,000 from the resumed one.
 
 Evaluations do not log to W&B. Each one writes `run.json` beside its report: the system, the
 checkpoint, the retriever fingerprint, the sampling settings, the config fingerprint and the
@@ -760,7 +779,7 @@ worker count. That file is the record for the eval rows.
 | `test_in_dist_4000-prompted_iterative`, `test_ood_2542-prompted_iterative` | prompted iterative eval | `run.json` under `results/raw/<set>/prompted_iterative/` |
 | `sft` | SFT-only training | `5jek1pmk` (eval: `run.json` under `results/raw/<set>/sft_only/`) |
 | `lambda_frontier-lam0.05` | trained policy, final | `g54rvfv2` (same run as the λ=0.05 row) |
-| `lambda_frontier-lam0` | sweep, lambda=0 | `fdlds9h5` (steps 1-716, cut; failure case 10), `o1qxffgu` (resumed, steps 501-1,000) |
+| `lambda_frontier-lam0` | sweep, lambda=0 | `fdlds9h5` (steps 1–716, cut; failure case 10), `o1qxffgu` (resumed, steps 501–1,000) |
 | `lambda_frontier-lam0.02` | sweep, lambda=0.02 | `rfft76h2` |
 | `lambda_frontier-lam0.05` | sweep, lambda=0.05 | `g54rvfv2` |
 | `lambda_frontier-lam0.1` | sweep, lambda=0.1 | `i52nvq0x` |
@@ -893,8 +912,8 @@ sequence. What is committed is what this file shows: `results/tables/`,
 `results/frontier.md` and the two figures.
 
 **Workers.** `eval-run` runs 16 episodes at once by default, and step 5 did. The
-out-of-distribution `prompted_iterative` and `vanilla_rag` runs were redone after #63, at 16
-and 8; both held the GPU at 84-88 C, so step 7 ran at 4, which held it at 81-84 C. The count changes how
+out-of-distribution `prompted_iterative` and `vanilla_rag` runs were redone after [#63](https://github.com/stuBBornButterfly/VeriSearch/pull/63), at 16
+and 8; both held the GPU at 84–88 °C, so step 7 ran at 4, which held it at 81–84 °C. The count changes how
 episodes are batched, not how they are decoded: greedy, one episode per question. vLLM does
 not promise bit-identical output across batch sizes, so a rerun at another count can differ
 on the odd token; it does not change what is measured. Each `run.json` records its count.
@@ -914,5 +933,78 @@ is stale rather than merely old.
 | Tahsinul Haque Dhrubo (30%) | RL core: episode loop, parser, reward components, GRPO training loop and masking; `rl_method.md` and `failure_cases.md` |
 
 Method detail for the RL half is in **[`rl_method.md`](rl_method.md)**. Reviews
-and merges: Ayesha. The ownership split is PROJECT.md section 0 and is reported
+and merges: Ayesha. The ownership split is set in the brief (§0) and is reported
 here because a joint result with an unstated split is not a reportable one.
+
+---
+
+## Appendix A. How the numbers are produced
+
+No number in this report was typed by hand. Each results table is the printed output of one
+of the commands below, pasted rather than retyped; an HTML comment above each table names the
+function that printed it. The commands:
+
+```bash
+# The two servers every run talks to: the index, and the policy with every
+# trained adapter under its run name.
+python -m verisearch.cli serve-retrieval --index data/index/corpus --corpus data/processed/corpus.jsonl
+python -m verisearch.cli serve-policy
+
+# Once per eval set. Pins the examples and the retriever every run shares.
+python -m verisearch.cli eval-context --index data/index/corpus \
+    --examples data/processed/test_in_dist_4000.jsonl \
+    --dataset hotpotqa+2wikimultihopqa --split test --k 3 \
+    --out results/raw/test_in_dist_4000/context.json
+
+# Once per system in the baseline table. Writes results, report, trajectories
+# and run.json into --out-dir.
+python -m verisearch.cli eval-run --kind prompted_iterative \
+    --examples data/processed/test_in_dist_4000.jsonl \
+    --context results/raw/test_in_dist_4000/context.json \
+    --run-name test_in_dist_4000-prompted_iterative \
+    --out-dir results/raw/test_in_dist_4000/prompted_iterative
+
+# The headline: paired deltas, candidate minus reference, and the joint claim.
+python -m verisearch.cli eval-compare \
+    --reference results/raw/test_in_dist_4000/prompted_iterative \
+    --candidate results/raw/test_in_dist_4000/trained
+
+# The sweep: train every lambda, evaluate every lambda, then the frontier.
+PHASE=train scripts/04_sweep.sh
+PHASE=eval EXAMPLES=... CONTEXT=... scripts/04_sweep.sh
+FIGURE=results/figures/frontier.png scripts/04_sweep.sh
+
+# Serving, at concurrency 1/8/32.
+scripts/05_serve_bench.sh
+```
+
+`EvalReport.summary()`, `Comparison.summary()`, `frontier_table()` and
+`BenchReport.table()` are the four functions that produce these numbers. If a
+row here has no function behind it, that row is the bug.
+
+`tests/test_report.py` checks this file against the code: every metric field on
+`EvalReport`, every `BaselineKind`, every `FailureReason`, every `Comparison`
+delta and every lambda in `configs/sweep_lambda.yaml` must have a row or a
+column here. Add a metric to the model and this file fails until it has a home.
+Rename one and it fails until the row is renamed with it. Rows are tied to field
+names by `field:` HTML comments, which carry the coupling without rendering.
+
+---
+
+## Appendix B. Glossary
+
+| Term | Meaning in this report |
+|---|---|
+| Multi-hop F1 | token-level F1 between the normalised answer and the best-matching gold answer |
+| Exact match (EM) | 1 if the normalised answer equals a gold answer, else 0 |
+| Unsupported-claim rate | for each answer, the share of its claims that no passage retrieved in the same episode entails, averaged over answered questions; entailment is judged by an NLI model (`DeBERTa-v3-base-mnli-fever-anli`, threshold 0.5) |
+| Precision@k, recall@k | share of retrieved passages that are gold, and share of gold passages retrieved, matched by page title, k = 3 |
+| Searches per question | search calls in an episode, averaged over questions |
+| λ (lambda) | the cost per search in the reward, `λ × searches / 4` |
+| GRPO | Group Relative Policy Optimization: each question is answered 8 times, and each episode is scored relative to the others in its group; no value network |
+| SFT | supervised fine-tuning, here on the prompted model's correct training episodes |
+| LoRA | a low-rank adapter trained on top of the frozen base model |
+| KL | divergence of the policy from the starting model, penalised with β = 0.04 |
+| NLI | natural-language inference: whether a passage entails a claim |
+| In distribution / out of distribution (OOD) | test questions from the training datasets / from datasets never trained on |
+| Paired 95% CI | percentile bootstrap over per-question differences, 1,000 resamples |
