@@ -13,7 +13,8 @@ see [Contributions](#contributions).
 > Interpretation written after the results is marked as such: "What the verdict does and
 > does not say" (section 1), "What the numbers say, written after them" (sections 4 and 5),
 > "What the sweep shows" (section 6), section 7's observations, section 8's reading,
-> section 9's states and the one threat in section 10 that says so.
+> section 9's states, the one threat in section 10 that says so, and section 11's training
+> curves, added on 2026-12-27 when the W&B runs could not be synced.
 
 ---
 
@@ -486,7 +487,8 @@ what it found.
 | 0.05 <!--lambda:0.05--> | `lambda_frontier-lam0.05` | `results/raw/sweep_lambda/lambda_frontier-lam0.05/report.json` | `g54rvfv2` |
 | 0.1 <!--lambda:0.1--> | `lambda_frontier-lam0.1` | `results/raw/sweep_lambda/lambda_frontier-lam0.1/report.json` | `i52nvq0x` |
 
-All four exist. W&B entries are offline run IDs, not yet synced (section 11).
+All four exist. W&B entries are offline run IDs that were never synced; section 11 has the
+training curves in their place.
 
 lambda=0 cannot be dropped for budget. Every other point is read relative to the
 un-penalised run, and `SweepSpec` refuses a manifest without it. If the GPU
@@ -649,13 +651,14 @@ not a summary of one.
 | Every accuracy number carries a 95% bootstrap CI | **met** | `bootstrap_ci`, 1000 resamples, and `EvalReport` has no bare float accuracy field |
 | 4 baselines on identical eval sets with the identical retriever | **met** | one `context.json` per set, retriever `de2d9bdcc12d-e7b67c849d5f578f` in every report; `check_comparable` passed for all ten comparisons |
 | Lambda sweep, 4+ points, plotted as a frontier | **met, with no monotone trade-off** | four runs, table and figure (section 6); the diagnostic reports no trade-off across all four, and finds one from λ=0.02 up |
-| Jenkins green on `main`, all stages | **met** for the stages that run on every merge | `continuous-integration/jenkins/branch` green on `8546119`; the two nightly GPU stages are switched off until the Jenkins machine's GPU switches are set |
+| Jenkins green on `main`, all stages | **met** for the stages that run on every merge | `continuous-integration/jenkins/branch` green on `6ddaf3e`; the two nightly GPU stages are switched off until the Jenkins machine's GPU switches are set |
 | `mypy --strict` clean, zero ignores outside `pyproject.toml` | **met** | CI typecheck stage |
-| Report published with plots, 3+ failure cases, W&B links | **met except the W&B links** | this file and the frontier figure; four failure cases from real training (section 7); the W&B runs are offline until synced (section 11) |
+| Report published with plots, 3+ failure cases, W&B links | **met except the W&B links** | this file, the frontier figure and the training curves; four failure cases from real training (section 7); the W&B runs could not be synced, so the per-step training logs are committed in their place (section 11) |
 
 Two rows are only partly met: the first, which holds in distribution and not out of it, and
-the last, which waits on the W&B sync. Section 2 asks for all of them, so by its own rule the
-project has not met every criterion yet, and this table does not round either row up.
+the last, which has no W&B links. The committed training logs carry the numbers those links
+would have shown, but the criterion names links. Section 2 asks for all of them, so by its own
+rule the project has not met every criterion, and this table does not round either row up.
 
 ---
 
@@ -713,11 +716,38 @@ general.
 Section 2 requires run links. W&B project: `verisearch` (`logging.wandb_project` in
 `configs/base.yaml`).
 
-**The training runs were logged offline and are not synced yet.** The training machine runs
+**The training runs were logged offline and could not be synced.** The training machine runs
 with `WANDB_MODE=offline`, so each run is a folder under `wandb/` in the training checkout,
-named by its run ID. Syncing needs the project owner's W&B login (`wandb sync
-wandb/offline-run-*`), and a run's link is `https://wandb.ai/<entity>/verisearch/runs/<ID>`
-once it is. Until then this criterion is not met; section 9 says so.
+named by its run ID (the table below). The sync to wandb.ai did not go through, so there are
+no run links, and section 9 counts the criterion as not met.
+
+**The per-step numbers are committed instead,** from the same source W&B would have read.
+Each GRPO run's trainer saved its whole log history, one entry per step, in its last
+`trainer_state.json`; SFT's console log kept its per-step loss. `spikes/training_curves.py
+export` copies them into `results/tables/training/`, one CSV per run (reward, its spread, the
+zero-variance share, KL, completion length, the vLLM-trainer log-prob gap, loss, gradient
+norm and step time), and `plot` draws the figure below from those CSVs and writes the
+per-run summary, [`results/tables/training.md`](../results/tables/training.md). What has no
+committed equivalent is W&B's system charts (GPU memory and temperature).
+
+![Training curves for the four lambda runs and SFT](../results/figures/training_curves.png)
+
+*Added 2026-12-27, after the results.* What the curves show:
+
+- **Reward rises, then stays noisy.** The step mean goes from 0.55-0.60 over steps 1-100 to
+  0.75-0.83 over steps 901-1,000. One step is one question, so even the 50-step mean moves by
+  about 0.1. The reward includes the search penalty, so its level does not compare across
+  lambda.
+- **λ=0.02 is the run apart.** Its completions grew from 59 to 68 tokens while the other three
+  fell to 27-34 (it kept its `<think>` turn; failure case 11), it had 28 zero-variance steps
+  against 134-177 (failure case 9), and its vLLM-trainer log-prob gap over steps 501-1,000
+  averaged 0.022 against 0.027-0.030.
+- **KL's 50-step median stays under 0.13, and single steps spike.** The largest is 1,433, at
+  λ=0.1 step 871 (failure case 8); `training.md` lists each run's maximum and how many steps
+  passed 1.
+
+A run's CSV is `results/tables/training/<run name>.csv`. λ=0's joins two runs, as its row
+below does: steps 1-500 from the cut run, 501-1,000 from the resumed one.
 
 Evaluations do not log to W&B. Each one writes `run.json` beside its report: the system, the
 checkpoint, the retriever fingerprint, the sampling settings, the config fingerprint and the
@@ -845,6 +875,11 @@ for set in test_in_dist_4000 test_ood_2542; do
       --out results/raw/comparisons/$set-sft_only-vs-prompted_iterative.json
 done
 
+# 8b. Section 11's training curves: export reads the checkpoints, plot reads only the CSVs.
+python spikes/training_curves.py export --checkpoints checkpoints --out results/tables/training
+python spikes/training_curves.py plot --data results/tables/training \
+    --figure results/figures/training_curves.png --table results/tables/training.md
+
 # 9. Serving (serve-policy up): the policy server, then the benchmark.
 $C serve-api --model lambda_frontier-lam0.05 --checkpoint checkpoints/lambda_frontier-lam0.05 $CFG
 CONFIG="configs/base.yaml configs/gpu_12gb.yaml" scripts/05_serve_bench.sh   # dev questions, 1/8/32
@@ -852,9 +887,10 @@ CONFIG="configs/base.yaml configs/gpu_12gb.yaml" scripts/05_serve_bench.sh   # d
 
 Every eval-run writes `results.jsonl`, `report.json`, the trajectories and
 `run.json` into its `--out-dir`; the tables above are those reports, pasted.
-`results/` and `checkpoints/` are git-ignored, so the numbers live with the
+`results/raw/` and `checkpoints/` are git-ignored, so the numbers live with the
 machine that measured them, and the fingerprints are what tie them to this
-sequence.
+sequence. What is committed is what this file shows: `results/tables/`,
+`results/frontier.md` and the two figures.
 
 **Workers.** `eval-run` runs 16 episodes at once by default, and step 5 did. The
 out-of-distribution `prompted_iterative` and `vanilla_rag` runs were redone after #63, at 16

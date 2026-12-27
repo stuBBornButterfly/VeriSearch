@@ -48,6 +48,8 @@ results/figures/*
 # for its author and nobody else. The table behind it is results/frontier.md,
 # which is not under an ignored path.
 !results/figures/frontier.png
+# ...and section 11's training curves, drawn from results/tables/training/.
+!results/figures/training_curves.png
 
 # Model weights
 *.bin

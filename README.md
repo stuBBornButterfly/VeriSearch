@@ -49,7 +49,9 @@ What the headline leaves out, all in the report:
   λ=0 searched less than λ=0.02. One seed per point.
 - **Three of the four policies stopped writing a `<think>` turn.** Nothing in the reward paid
   for one (failure case 11).
-- **The W&B runs are offline** until the owner syncs them.
+- **There are no W&B links.** The runs were logged offline and could not be synced; the
+  per-step training logs and their curves are committed instead
+  ([`results/tables/training/`](results/tables/training/), report section 11).
 
 ![Accuracy versus searches across the λ sweep](results/figures/frontier.png)
 
